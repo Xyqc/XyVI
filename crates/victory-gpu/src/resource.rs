@@ -3167,11 +3167,26 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         }
         None => 0,
     };
+    // Why nothing went, said at most once a minute (`VICTORY_WAVE_WHY`-style):
+    // the pass's plan, and, when it asked, what it found (a cut-off before the
+    // idle time reaches into the ring's 2 minutes, or no idle candidate).
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let said = |text: String| {
+        let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n <= 4 || n.is_power_of_two() {
+            tracing::info!(n, "slot eviction: {text}");
+        }
+    };
     if need == 0 {
+        said(format!(
+            "nothing to let go now (evicting {})",
+            EVICTING.load(Relaxed)
+        ));
         return (0, 0);
     }
     // Not yet a frame `idle_ms` back: nothing is known idle by its slots.
     let Some(cutoff) = cutoff else {
+        said(format!("asked for {} bytes but the idle time ({idle_ms} ms) reaches past the last 2 minutes of frame points", need >> 20));
         return (0, 0);
     };
     // Held to the end: a texture leaves the table before it is freed, under
@@ -3202,6 +3217,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         }
     }
     if copies.is_empty() {
+        said(format!("asked for {} bytes but no idle candidate: every texture the title fills was used within the idle time or its copy is held by a list", need >> 20));
         return (0, 0);
     }
     let (slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, frame, cutoff);

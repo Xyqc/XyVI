@@ -826,6 +826,32 @@ fn log_memory() {
         mb(card[0]),
         mb(card[3]),
     );
+    if crate::resource::SLOT_EVICT[0].load(Relaxed) > 0
+        || crate::resource::SLOT_STATE[0].load(Relaxed) > 0
+    {
+        let [evicted, evicted_bytes, slots_back, remade, remade_fast, away_tenths, gave_up, picks] =
+            crate::resource::SLOT_EVICT.each_ref().map(|n| n.load(Relaxed));
+        let [on, idle, kept, blocked] =
+            crate::resource::SLOT_STATE.each_ref().map(|n| n.load(Relaxed));
+        tracing::info!(
+            "slot eviction (VICTORY_SLOT_EVICT): {} copies let go ({:.0} MB) with {} slots put back \
+             to waiting; {} made again since ({} of them back within 2 s, {} tenths of a second \
+             away in all, {} attempts given up, {} textures their slots' picks may not take); \
+             now evicting {}, {} idle-looking ({} kept for their slots' table stamps, {} blocked)",
+            evicted,
+            mb(evicted_bytes),
+            slots_back,
+            remade,
+            remade_fast,
+            away_tenths,
+            gave_up,
+            picks,
+            on,
+            idle,
+            kept,
+            blocked
+        );
+    }
     {
         let [textures, staging] = crate::pool::memory();
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");

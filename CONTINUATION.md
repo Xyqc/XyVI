@@ -68,7 +68,17 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
 
 **Launcher work this checkpoint:** `-More` passthrough on the RTX launcher (keys snapshot before enumeration); `VICTORY_D3D12_DEBUG`/`VICTORY_D3D12_GBV` preserved through the launcher's env cleanup; a positive log line when the debug layer enables; a new `fps` preset (`-Preset fps`: TEXTURE_NO_WAIT=1, THIN_THREADS=16, balanced relay/card steps) from the measured CPU-bound breakdown â€” to A/B against balanced.
 
+### Checkpoint 6 (this commit): slot eviction enabled; live screenshots; cutscene verified
+
+**Slot eviction turned on for the RTX profile** (VICTORY_SLOT_EVICT=1, 512 MB/pass): the built-in remedy for the measured starvation (textures + render targets over the 6 GB card; 18,200 queued textures while ~41,000 slots were held back for room). The mechanism is the ported memory-stack work, already wired into the once-a-second sweep and already patched against its upstream hang; evictions start when scene textures go idle (in the cutscene nothing is idle, so none yet — the effect shows at the scene change into the prison).
+
+**Screenshot pipeline**: window capture of the game window works (GDI CopyFromScreen after SetForegroundWindow; the earlier white-surfaces note was about a different capture path). Screenshots in target\shot-*.png. Verified: the Lucia loading art at 350 fps, then the cutscene's cinematic defocus shot with subtitles at 14.7 fps / 1,058 draws / dropped 117 (the RT stages, by design).
+
+**fps preset A/B (loading/streaming phase)**: balanced showed the streaming phase at 7-8 fps/130 ms with preparing 128 ms (refreshes 31.6 of 37 flushes of ~6,400, card copies 11.6, flights 43.5); the fps preset showed 7-8 fps/130 ms too — NO_WAIT removed the wait-for-title-memory stalls (0.0 ms waited) but the refresh work itself dominates. The card idles 40-44% of the frame. The prison comparison is the meaningful one; it needs the slot evictions to have run first.
+
+**Debug-layer root-SRV warnings** (id=538, root SRV of a resource in COPY_DEST): for root-descriptor buffers this is the debug layer's known over-warning; our own compare passes transition correctly (own.record emits COPY_DEST to UAV to NON_PIXEL_SHADER_RESOURCE). Not a correctness fault; deprioritized.
+
 ### Remaining bottlenecks (next tasks)
-1. **Texture starvation on 6 GB** (black NPCs): the demand (textures 5,059 + render targets 1,721) exceeds the card. Options to evaluate with runs: a lower internal/output target to shrink render targets, or a tighter sweep policy for placed host copies. The 82% line cannot admit new textures while the live set alone exceeds it.
-2. **The 3 wave64 rejects**: new lowering machinery needed (LDS meetings for lane-branched access / wave-local for LDS programs) â€” sized after the exact lowerings are inspected against the dumped containers.
-3. **CPU-bound gameplay**: A/B the new `fps` preset against balanced in the prison scene (frame line + F3), and measure whether THIN_THREADS=16 and NO_WAIT=1 improve the 140 ms preparing without visual regressions.
+1. **Prison observation with slot eviction + fps preset**: watch sweeps start when cutscene textures go cold; NPCs/textures in the prison; frame-line breakdown.
+2. **CPU-bound gameplay** (preparing ~120-140 ms vs GPU 33-41 ms, card idle 40-44%): the refresh work (~6,000/frame at ~90% copying nothing) is the largest CPU item; candidates are a cheaper change test (fingerprint the unchanged pieces) or the performance preset's card steps with eviction guarding the texture side. A/B after the prison observation.
+3. **The 3 wave64 rejects**: new lowering machinery (LDS meetings for lane-branched access / wave-local for LDS programs).
