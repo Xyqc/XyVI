@@ -1,0 +1,80 @@
+﻿# RTX 3060 Laptop 6 GB + Intel i7-13700H (6P+8E / 20 logical) + 32 GB DDR4.
+# .\scripts\play-rtx3060-13700h.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Exe,
+    [ValidateSet('release','diag')][string]$Build = 'release',
+    [ValidateSet('quality','balanced','performance','dlaa','off')][string]$Dlss = 'quality',
+    [ValidateSet('balanced','performance','fps')][string]$Preset = 'balanced',
+    [switch]$Preload,
+    # Extra VICTORY_* switches for this run, as the base launcher takes them
+    # (`-More @{VICTORY_D3D12_DEBUG='1'}`). They override the profile's own.
+    [hashtable]$More = @{}
+)
+$launcher = Join-Path $PSScriptRoot 'play-foxhound.ps1'
+if (-not (Test-Path -LiteralPath $launcher)) { throw "Missing launcher: $launcher" }
+if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw "Game executable not found: $Exe" }
+
+# This profile is tuned for the laptop RTX 3060. Refuse to launch under a different
+# adapter instead of silently applying its memory and worker assumptions elsewhere.
+try {
+    $videoAdapters = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction Stop)
+} catch {
+    throw "Could not inspect installed video adapters: $($_.Exception.Message)"
+}
+$adapterNames = @($videoAdapters | ForEach-Object { $_.Name } | Where-Object { $_ })
+if (-not ($adapterNames | Where-Object { $_ -match 'RTX\s*3060\s*Laptop\s*GPU' })) {
+    $found = if ($adapterNames.Count) { $adapterNames -join ', ' } else { 'none reported' }
+    throw "This profile requires an NVIDIA GeForce RTX 3060 Laptop GPU; detected: $found"
+}
+
+$profile = @{
+    # Keep hardware ray tracing and frame generation completely off on this 6 GB profile.
+    VICTORY_BVH_BUILDER = '0'; VICTORY_RT_RESOLVE = '0'; VICTORY_ACTIVATE_RAYS = '0'
+    VICTORY_FRAMEGEN = '0'; VICTORY_FRAMEGEN_X = '0'; VICTORY_FSR_FRAMEGEN = '0'
+    # NVIDIA Wave32 translation, pipeline wait-once, and PR #499's 20-logical-CPU tier.
+    VICTORY_THREAD_TICKET = '1'; VICTORY_PIPELINE_WAIT_ONCE = '1'
+    VICTORY_PLACED_ORDER = '1'; VICTORY_THIN_THREADS = '12'; VICTORY_UNDER_THREADS = '8'; VICTORY_LAND_THREADS = '6'
+}
+if ($Preset -eq 'performance') {
+    # More aggressive relay/card-side work; may increase visual artefacts on some scenes.
+    $profile.VICTORY_RELAY = '2'
+    $profile.VICTORY_CARD_STEPS = '2'
+    $profile.VICTORY_TEXTURE_NO_WAIT = '1'
+    $profile.VICTORY_TEXTURE_ROOM_PERCENT = '86'
+} elseif ($Preset -eq 'fps') {
+    # CPU-bound relief measured on this laptop (2026-11-29 cutscene/prison run:
+    # preparing 140 ms of a 200 ms frame, GPU only 33-41 ms, the card idle 49 ms):
+    # texture refreshes no longer hold the submitting thread (they still run on the
+    # other threads; a texture can show a frame stale), and more threads translate
+    # list calls (the 12/8/6 tier was a proposal, never A/B'd here). Relay and card
+    # steps stay at the balanced values that avoid the known stage-2 skinned-mesh
+    # issue.
+    $profile.VICTORY_RELAY = '1'
+    $profile.VICTORY_CARD_STEPS = '0'
+    $profile.VICTORY_TEXTURE_NO_WAIT = '1'
+    $profile.VICTORY_TEXTURE_CATCHUP = '1'
+    $profile.VICTORY_TEXTURE_ROOM_PERCENT = '82'
+    $profile.VICTORY_THIN_THREADS = '16'
+    $profile.VICTORY_UNDER_THREADS = '8'
+    $profile.VICTORY_LAND_THREADS = '6'
+} else {
+    # Balanced: wait for complete texture refreshes, avoid the known stage-2
+    # skinned-mesh issue, and drain large texture backlogs sooner. Catch-up is
+    # activated only for 1,024+ queued slots; residency pressure still bounds bytes.
+    $profile.VICTORY_RELAY = '1'
+    $profile.VICTORY_CARD_STEPS = '0'
+    $profile.VICTORY_TEXTURE_NO_WAIT = '0'
+    $profile.VICTORY_TEXTURE_CATCHUP = '1'
+    $profile.VICTORY_TEXTURE_ROOM_PERCENT = '82'
+}
+$launch = @{
+    Exe = $Exe; Build = $Build; SeriesS = $true; Dlss = $Dlss
+    NoFrameGenReady = $true; More = $profile
+}
+# The run's own switches on top of the profile's (a snapshot of the keys:
+# enumerating a literal's Keys live can throw "collection was modified").
+foreach ($k in @($More.Keys)) { $profile[$k] = [string]$More[$k] }
+if ($Preload) { $launch.Preload = $true }
+& $launcher @launch
+exit $LASTEXITCODE
