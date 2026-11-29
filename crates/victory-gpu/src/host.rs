@@ -1,4 +1,4 @@
-//! The host GPU: one D3D12 device and direct queue (decision 0007), and a
+﻿//! The host GPU: one D3D12 device and direct queue (decision 0007), and a
 //! window to present on.
 //!
 //! shortcut: every submission is waited for, so CPU and GPU never overlap
@@ -4736,7 +4736,7 @@ const READ_KINDS: [&str; 5] = [
 
 /// Since the last frame-rate line: microseconds of `title memory read` waits, by what was read.
 ///
-/// `LATE_STATS[13..]` counts how often each kind blocks a submission —about once a frame —while the wait they cause
+/// `LATE_STATS[13..]` counts how often each kind blocks a submission â€”about once a frame â€”while the wait they cause
 /// is 226-249 ms a frame, so the count says nothing about which kind owns the time. This does.
 static READ_WAITED: [std::sync::atomic::AtomicU64; READ_KINDS.len()] =
     [const { std::sync::atomic::AtomicU64::new(0) }; READ_KINDS.len()];
@@ -9127,7 +9127,7 @@ impl Host {
         }
         // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() {
+        let groups: Vec<&[Option<ID3D12CommandList>]> = if self::timing() {
             firsts
                 .iter()
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
@@ -9169,7 +9169,7 @@ impl Host {
             // of copies in the card's memory, with the last): every
             // command's time on the card goes to the sums by pipeline.
             #[cfg(feature = "diagnostics")]
-            if timing() {
+            if self::timing() {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
                 for (ms, op) in runs[i].slowest(frequency, usize::MAX) {
@@ -9180,7 +9180,7 @@ impl Host {
             // > 1` was the test): the two 50 ms lists of the gameplay
             // frame, each a submission of its own, printed nothing.
             #[cfg(feature = "diagnostics")]
-            if timing() && started.elapsed() > std::time::Duration::from_millis(50) {
+            if self::timing() && started.elapsed() > std::time::Duration::from_millis(50) {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
                 let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -10356,7 +10356,7 @@ impl HostList {
     }
 
     /// For tests: whether the list's read-back wants a *fresh* target for
-    /// `resource` — one whose ticket has not gone stale. A stale target is
+    /// `resource` â€” one whose ticket has not gone stale. A stale target is
     /// one the title's memory reuse invalidated, which the list must
     /// re-register on the next write of `resource`.
     #[cfg(test)]
@@ -15921,7 +15921,7 @@ fn defrag_buffer(
     made.ok_or_else(windows::core::Error::empty)
 }
 
-/// 人脸重定位会合计数的 GPU 缓冲区；第一次绑定前先在当前列表里清零。
+/// äººè„¸é‡å®šä½ä¼šåˆè®¡æ•°çš„ GPU ç¼“å†²åŒºï¼›ç¬¬ä¸€æ¬¡ç»‘å®šå‰å…ˆåœ¨å½“å‰åˆ—è¡¨é‡Œæ¸…é›¶ã€‚
 /// The face-relocation counter buffer. The first list to bind it copies zeros
 /// in before the dispatch, on that same list.
 pub(crate) fn bind_defrag_counter(list: &ID3D12GraphicsCommandList) -> Option<u64> {

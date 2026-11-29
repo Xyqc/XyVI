@@ -1341,6 +1341,7 @@ fn log_heap_elsewhere() {
     // Shown kind by found kind (`crate::shadow::copy_kind`).
     let w = |shown: usize, found: usize| HEAP_ELSEWHERE_WHY[shown * 5 + found].load(Relaxed);
     let (looks, passes) = (HEAP_LOOKS[0].load(Relaxed), HEAP_LOOKS[1].load(Relaxed));
+    let mb = |v: u64| v as f64 / (1 << 20) as f64;
     let elsewhere = HEAP_VIEWS_ELSEWHERE.load(Relaxed);
     let named = [w(0, 1), w(1, 1), w(2, 1), w(1, 2), w(1, 3), w(3, 1), w(3, 3), (0..5).map(|f| w(4, f)).sum::<u64>()];
     tracing::info!(
