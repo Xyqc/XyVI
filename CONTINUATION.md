@@ -1,0 +1,74 @@
+# VIctory-NVIDIA Continuation Log
+
+## Checkpoint 1 (commit 92eb24c): baseline restore + first fixes
+
+### Baseline
+- Project restored to commit `f5cd071` (pre-Aider baseline); all Aider commits reverted and their artifact files deleted; Git history fully preserved.
+
+### Implemented in checkpoint 1
+1. **Title 30 fps cap lifted** (biggest FPS lever). Every launch path set only `VICTORY_FRAME_INTERVAL_US` (our clock) — the title's own limiter still pinned frames at exactly 30.0 fps (confirmed in log `victory-nvidia-20261129-103817.log`: flat 30.0/33.3 ms through the whole loading sequence). Wired `VICTORY_FRAME_INTERVAL_MS` into `apps/victory/src/play.rs` and `scripts/play-foxhound.ps1`, derived from the same `-Fps` the launcher already asks for; `run.rs` now patches the title's three rate reads (BLAKE3-hash-guarded, so other title builds are left alone).
+2. **Descriptor heap intermediate sizes** (`crates/victory-gpu/src/descriptor/host.rs`): `probe_view_limit` now tries 1.25M/1.5M/1.75M descriptor heaps before the 1M portable cap; fits more of the title's 1,245,184 views without remapping.
+3. **Wave64 widen for single-wave programs** (`crates/victory-shader/src/emit/mod.rs`): wave64 compute programs with a thread group of exactly 64 lanes (one console wave per group) now try the wave-wide branch form even when they are not in the hardcoded scene-kernel digest list. Structurally safe (no cross-wave coordination; `pairs` path untouched).
+
+### Validation
+- `cargo check --locked --workspace`: clean.
+- `victory-shader` lib: 290 passed / 0 failed. Wave subset: 29 passed.
+- `victory-gpu` descriptor tests: 63 passed; pipeline: 25 passed; device: 11 passed.
+- `victory` package: 28 passed (settings test updated for the new `VICTORY_FRAME_INTERVAL_MS` key).
+- `victory-loader` lib: 43 passed serially. Pre-existing flake found and characterized: `console_insn::tests::a_clzero_loop_becomes_plain_stores` fails ~half the time under parallel threads, passes with `--test-threads=1`; unrelated to these changes (victory-loader untouched this session except no changes at all).
+
+### Diagnostics milestone: the 29 "unimplemented pipeline" warnings decoded
+From `victory-nvidia-20261129-103817.log` description dumps + `d3d12_xs.h` vtable enumeration:
+- Slot 0x1c8 = device method 50 = **`DeserializeGraphicsPipelineStateX`**; slot 0x218 = method 60 = **`DeserializeComputePipelineStateX`**.
+- Both are `(this, D3D12XBOX_DESERIALIZE_*_PIPELINE_STATE*, REFIID, void**)` — the title restoring pipelines from its **shipped PSO cache** (root signature, driver packet, pipeline metadata, per-stage console GPU code + metadata). Logged fields matched the struct layouts exactly (e.g. compute: packet 0x1c bytes, metadata 0x14, CS code 0x240, CS metadata 0x198).
+- On failure the title silently drops those pipelines' draws.
+
+### Checkpoint 2 (this commit): pipeline deserialization groundwork
+- `crates/victory-gpu/src/device.rs`: both slots now parse the real structure (fields + per-stage blob arrays, exact layouts from the header), log all fields with bounded hex dumps of packet/metadata/blobs on the first calls and powers of two, and route a shader blob that is a DXBC container through the ordinary creation path for compute (`pipeline::from_deserialized`). Non-DXBC blobs keep the old behavior (E_NOTIMPL) but now log their format for the follow-up run.
+- `crates/victory-gpu/src/pipeline.rs`: `shared()` (shared container entry) and `from_deserialized()` (hand_out wrapper) added.
+- Validation: workspace check clean; device tests 11/11; pipeline tests 25/25.
+
+### Checkpoint 3 (this commit): wave64 widen coverage extended
+- `crates/victory-shader/src/emit/mod.rs`: `driver_loop` no longer requires an ACCC-only container — a wave64 compute program whose original error is `DIVERGENT_MASK_EXCHANGE` now gets the active-loop widen attempt regardless of container kind (the latch-shape guard inside `widen` keeps it exact; non-matching programs return their original error unchanged). The widen call now passes `groups` for the driver-loop case too, engaging the per-console-wave meetings ([`with_pair_meetings`]) for multi-wave groups.
+- Validation: victory-shader lib 290 passed / 0 failed (serial); wave64 subset 14/14; workspace check clean.
+- Note: the 3 still-rejected wave64 hashes (`02384a60fda6f2d0`, `6b82bc7d22016cb5`, `926c46bab3b86bd6`) will show which of the two paths (single-wave widen or driver-loop widen) recovers them on the next run; `VICTORY_WAVE_WHY=1` prints the per-form outcomes.
+- Cache note: the descriptor-heap change alters `view_heap_limit` in the translation fingerprint → one-time full shader retranslation after this update (the pipeline library then re-saves).
+
+### Checkpoint 4 (this commit): diagnostics + cleanups + design analysis
+
+- `crates/victory-gpu/src/descriptor/host.rs`: the misaligned-UAV refusal now logs the full guest descriptor (start/address/format/stride/first/count/dword-alignment) for the next run to trace, as the development report asked before any fallback change.
+- `crates/victory-gpu/src/pipeline/known.rs`: the two `drop(Copy)` warnings fixed (`let _ = insert(...)`).
+- Validation: workspace check clean, both warnings gone.
+
+### Design analysis: descriptor coverage on the 1M cap (next major task)
+
+The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap, DYNAMIC=2^18) the arithmetic is fixed: `fitted = null - extra` = 737,855 title slots of the 1,245,184 requested. Even `DYNAMIC=0` covers only 999,999. **No allocation split covers the title's heap; the complete fix is descriptor remapping/virtualization:**
+
+- Heap layout stays: title mirrors `[0..fitted)`, dynamic `[fitted..null)`, null at `null`.
+- Shaders translated with `VICTORY_VIEW_REMAP=1` compute `index < fitted ? index : remap[index - fitted]` through a small GPU indirection table (a root SRV the host fills).
+- Host side: a write of title slot `i >= fitted` publishes the descriptor into a dynamic-region slot and records `remap[i-fitted] = slot` (with generation checks like the existing `made` records); a ring over the dynamic region with the existing `tabled`/`seen_since` LRU machinery picks victims.
+- Risk: a ring overwrite while an older mapping is still bound reads a wrong-type descriptor (heap-direct indexing is unvalidated) — the existing design carefully avoids that class of fault. Requires runtime tracing of the high-slot working set (the dev report's "highest seen about 720,000" suggests the high range is sparse) before the eviction policy can be chosen.
+- Status: **design only, not implemented** — needs the next game run's slot telemetry (the log already counts the highest title slot past the cap, `descriptor/host.rs:3958` diagnostic).
+
+### Session totals (this continuation)
+- Commits: 92eb24c (baseline restore + 3 fixes), a0f1532 (deserialization groundwork), 831fbbf (UAV diagnostic), 97ad8d6 (wave64 widen extension), 8509a58 (deserialization tests), this commit.
+- Test evidence: victory-shader 290/0 serial; victory-gpu descriptor 63/0, pipeline 25/0, device 11/0 (+2 new); victory 28/0; victory-loader 43/0 serial (pre-existing parallel flake documented).
+- Not measurable without a game run (launch forbidden): FPS, frame times, VRAM, RAM, load times. No benchmark results are claimed.
+
+### Checkpoint 5 (this commit): the cutscene crash diagnosed and fixed; live-run findings
+
+**The cutscene TDR was my wave-wide default.** The D3D12 debug layer (enabled via `VICTORY_D3D12_DEBUG=1`, now preserved by the launcher and logged positively) named the removal: `DXGI_ERROR_DEVICE_HUNG` — a group barrier inside a loop that the two host waves leave at different iterations waits forever. Both crashes reproduced at the same cutscene with the single-wave widen default-on; with it reverted to `VICTORY_WAVE_WIDE=1`-only (and `driver_loop` restored to its ACCC-only guard), the cutscene and prologue run with **zero device failures**.
+
+**Live-run state (log `victory-nvidia-20261129-150712.log`, diag build, debug layer):**
+- Cutscene and prologue (prison) run: alternating 33 fps/89-draw screens and 4–8 fps/1,000–3,050-draw gameplay; zero device removals over 4+ minutes of play.
+- Black NPCs / missing background details: the texture queue is permanently over its line — "5,059 MB in use + 1,721 MB kept for render targets = 6,785 MB against a line of 4,285 MB (82% of 5,226): no room, new textures wait"; 12,317 uploaded (3,452 MB), **18,200 waiting**. The card cannot hold the world's textures plus the render targets; the queue drains slowly as sweeps free old copies (matches the user's "low poly then normal" progression).
+- ~5 fps in the prison is CPU-bound: preparing 140 ms of a 190–212 ms frame (texture refreshes 36 ms across threads of 34 flushes/~6,100 refreshes/frame with ~89% copying nothing; card-copy passes 31 ms; waiting for flights 35 ms), GPU only 33–41 ms and idle 49 ms/frame.
+- The 300–450 "dropped without a host pipeline" per frame are the ray-tracing structure builder's stages, left out on purpose (RT off) — expected, not a fault.
+- The 3 wave64 compute rejects (`02384a60…`, `6b82bc7d…`, `926c46ba…`) are now precisely characterized (`WAVE64-WHY group=64 lds=true [LDS in a group over 32, an LDS read and write in one lane-branch region, v_readlane]`): their LDS access sits under a per-lane branch no wave-wide form can take, and `v_readlane` crosses the halves — they need new lowering machinery (LDS meetings for lane-branched access, or wave-local for LDS programs), not a widen.
+
+**Launcher work this checkpoint:** `-More` passthrough on the RTX launcher (keys snapshot before enumeration); `VICTORY_D3D12_DEBUG`/`VICTORY_D3D12_GBV` preserved through the launcher's env cleanup; a positive log line when the debug layer enables; a new `fps` preset (`-Preset fps`: TEXTURE_NO_WAIT=1, THIN_THREADS=16, balanced relay/card steps) from the measured CPU-bound breakdown — to A/B against balanced.
+
+### Remaining bottlenecks (next tasks)
+1. **Texture starvation on 6 GB** (black NPCs): the demand (textures 5,059 + render targets 1,721) exceeds the card. Options to evaluate with runs: a lower internal/output target to shrink render targets, or a tighter sweep policy for placed host copies. The 82% line cannot admit new textures while the live set alone exceeds it.
+2. **The 3 wave64 rejects**: new lowering machinery needed (LDS meetings for lane-branched access / wave-local for LDS programs) — sized after the exact lowerings are inspected against the dumped containers.
+3. **CPU-bound gameplay**: A/B the new `fps` preset against balanced in the prison scene (frame line + F3), and measure whether THIN_THREADS=16 and NO_WAIT=1 improve the 140 ms preparing without visual regressions.
