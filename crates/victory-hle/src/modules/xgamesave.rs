@@ -61,7 +61,10 @@ pub const BUFFER_TOO_SMALL: HRESULT = 0x8083_0007_u32 as i32;
 pub const BLOB_NOT_FOUND: HRESULT = 0x8083_0008_u32 as i32;
 
 /// Per user and title, as documented.
-const QUOTA: u64 = 256 << 20;
+// The manifest declares the title's persistent storage at 2048 MB; answer the
+// same for game saves, so a title that compares the two (or plans its
+// checkpoints against the quota it is told) never sees itself out of room.
+const QUOTA: u64 = 2048 << 20;
 /// What one update may write in all, as documented.
 const MAX_UPDATE: usize = 16 << 20;
 const MANIFEST: &str = "manifest";
@@ -429,7 +432,9 @@ impl Provider {
 
     fn remaining(&self) -> u64 {
         let _saves = saves_lock();
-        remaining(&self.root)
+        let left = remaining(&self.root);
+        tracing::info!(root = %self.root.display(), left, "game save: quota asked");
+        left
     }
 
     fn container(&self, name: &str) -> Container {
@@ -667,6 +672,7 @@ fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callba
             })
             .collect()
     };
+    tracing::info!(containers = infos.len(), "game save: the title asked for its containers");
     for (name, display, blob_count, total_size, last_modified) in &infos {
         let info = ContainerInfo {
             name: name.as_ptr(),
@@ -917,6 +923,7 @@ extern "system" fn create_update(
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
+    tracing::info!(container = %c.name, "game save: update opened");
     put(
         out,
         give(Update {
@@ -954,6 +961,7 @@ extern "system" fn write_blob(
         // SAFETY: the title passes `size` bytes.
         unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
     };
+    tracing::info!(container = %update.name, blob = %name, bytes = size, "game save: blob written to the update");
     update.changes.push((name, Some(data)));
     S_OK
 }
@@ -962,6 +970,7 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     // SAFETY: as in `write_blob`.
     match (unsafe { update.as_mut() }, text(name)) {
         (Some(update), Some(name)) if !name.is_empty() => {
+            tracing::info!(container = %update.name, blob = %name, "game save: blob deleted from the update");
             update.changes.push((name, None));
             S_OK
         }
