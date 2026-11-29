@@ -453,9 +453,14 @@ fn remaining(root: &Path) -> u64 {
 /// new version is written before the old one goes, so nothing it replaces
 /// counts there).
 fn no_room(written: u64, replaced: u64, used: u64, free: u64) -> Option<HRESULT> {
-    if written > QUOTA.saturating_sub(used) + replaced {
+    let over_quota = written > QUOTA.saturating_sub(used) + replaced;
+    let over_disk = written > free;
+    if over_quota || over_disk {
+        tracing::warn!(written, replaced, used, free, quota = QUOTA, over_quota, over_disk, "game save: no room for the update");
+    }
+    if over_quota {
         Some(QUOTA_EXCEEDED)
-    } else if written > free {
+    } else if over_disk {
         Some(OUT_OF_LOCAL_STORAGE)
     } else {
         None
@@ -474,6 +479,19 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
+        let began = std::time::Instant::now();
+        let hr = self.submit_inner();
+        let ms = began.elapsed().as_secs_f64() * 1e3;
+        if hr == S_OK {
+            tracing::info!(container = %self.name, ms = format!("{ms:.1}"), "game save: update committed");
+        } else {
+            tracing::warn!(container = %self.name, hr = format!("{hr:#010x}"), ms = format!("{ms:.1}"), "game save: update refused");
+        }
+        hr
+    }
+
+    /// The body of `submit`, timed and logged by it.
+    fn submit_inner(&self) -> HRESULT {
         let _saves = saves_lock();
         let current = match current(&self.dir) {
             Ok(v) => v,
@@ -482,6 +500,7 @@ impl Update {
         };
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             // Another container's name hashes alike: never mix the two.
+            tracing::warn!(container = %self.name, "game save: another container's name hashes alike; refusing the update");
             return NO_ACCESS;
         }
         // The blobs after the update: name → new data or the kept file.
@@ -507,6 +526,7 @@ impl Update {
             })
             .sum();
         if written > MAX_UPDATE {
+            tracing::warn!(container = %self.name, written, limit = MAX_UPDATE, "game save: the update is too big");
             return UPDATE_TOO_BIG;
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
@@ -522,6 +542,7 @@ impl Update {
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
         let number = current.as_ref().map_or(1, |v| v.highest + 1);
+        tracing::info!(container = %self.name, blobs = blobs.len(), written, version = number, "game save: writing a version");
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
@@ -543,6 +564,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
         Ok(None) => return S_OK,
         Err(e) => return io_error(&dir, &e),
     }
+    tracing::info!(container = %name, "game save: container deleted");
     let gone = dir.with_extension("gone");
     let _ = std::fs::remove_dir_all(&gone);
     step();
@@ -561,14 +583,16 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
         .map_err(|e| io_error(&c.dir, &e))?
         .ok_or(BLOB_NOT_FOUND)?;
     let names = names.unwrap_or_else(|| version.blobs.clone());
-    names
+    let blobs = names
         .into_iter()
         .map(|name| {
             let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
             let data = std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
             Ok((name, data))
         })
-        .collect()
+        .collect::<Result<Vec<(String, Vec<u8>)>, HRESULT>>()?;
+    tracing::info!(container = %c.name, blobs = blobs.len(), bytes = blobs.iter().map(|(_, b)| b.len()).sum::<usize>(), "game save: blobs read");
+    Ok(blobs)
 }
 
 /// One blob as the public API lays it out: name, size, data.
@@ -771,6 +795,7 @@ extern "system" fn create_container(
     if !valid_container(&name) {
         return INVALID_CONTAINER_NAME;
     }
+    tracing::info!(container = %name, "game save: container opened");
     put(out, give(p.container(&name)))
 }
 extern "system" fn close_container(_: This, container: *mut Container) {
