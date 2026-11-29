@@ -193,3 +193,22 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   VICTORY_INDIRECT_MERGE=1, and add VICTORY_CARD_BUFFERS_MIN_MB=1 (the log's
   own hint: skips the sub-1 MiB buffer copies that cost the submitting
   thread 39-47 ms a frame; the card reads title memory directly instead).
+
+### Addendum 3 (2026-11-29 evening)
+- The user's screenshots diagnosed: a speckled noised face and blotchy
+  foliage are outputs of refused wave64 compute passes (their buffers keep
+  stale title memory). With VICTORY_LDS_LAST_RESORT=1 (the write-only
+  shortcut retry, off by default upstream) THREE of the four refusing
+  computes now translate; only 0x6b82bc7d (one of the original three wave64
+  lighting computes) still refuses. To keep on for every run.
+- Autosave: the save system WORKS (saves\...\SARC0015 243 KB + Player
+  written by the 180308 run). The user's "COULDN'T SAVE" happened when the
+  GPU device was removed mid-autosave.
+- The 174108 run died with host GPU device removed (0x887A0006 invalid
+  command) during a 3.4 s prepare, the only novel switch being
+  VICTORY_INDIRECT_MERGE=1 (which joined nothing). INDIRECT_MERGE is off
+  until proven.
+- The blur in cutscenes: the 1080p scene is upscaled to the 1440p output;
+  also the cutscene Bink planes are soft by design at this scene size.
+  Static characters during loading are streaming pop-in at 5-6 fps (the
+  streaming threads starve behind the CPU wall).
