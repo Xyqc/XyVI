@@ -517,6 +517,22 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
         s.insert(k.trim().to_owned(), v.trim().to_owned());
     }
+    // This hardware profile keeps the experimental BVH/ray paths off by
+    // default, even if an old F1 settings file or --set requested them. The
+    // launcher's -RT switch (VICTORY_RT=1) opts in: the measured state of the
+    // builder on this laptop is unknown, and 6 GB of VRAM has to hold its
+    // arenas too, so it stays a decision the run asks for.
+    let rt = std::env::var("VICTORY_RT").is_ok_and(|v| v == "1")
+        || o.more.iter().any(|m| m.trim() == "VICTORY_RT=1");
+    for k in ["VICTORY_BVH_BUILDER", "VICTORY_RT_RESOLVE", "VICTORY_ACTIVATE_RAYS"] {
+        s.insert(k.to_owned(), if rt { "1".to_owned() } else { "0".to_owned() });
+    }
+    // No frame-generation backend on this RTX 3060 profile: avoid its VRAM reservation.
+    if o.no_framegen_ready {
+        for k in ["VICTORY_FRAMEGEN", "VICTORY_FRAMEGEN_X", "VICTORY_FSR_FRAMEGEN"] {
+            s.remove(k);
+        }
+    }
     // For the menu: what it shows as the current choices.
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
