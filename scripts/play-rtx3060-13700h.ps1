@@ -35,6 +35,19 @@ $profile = @{
     # NVIDIA Wave32 translation, pipeline wait-once, and PR #499's 20-logical-CPU tier.
     VICTORY_THREAD_TICKET = '1'; VICTORY_PIPELINE_WAIT_ONCE = '1'
     VICTORY_PLACED_ORDER = '1'; VICTORY_THIN_THREADS = '12'; VICTORY_UNDER_THREADS = '8'; VICTORY_LAND_THREADS = '6'
+    # The world's textures plus render targets ask more than the 6 GB card has
+    # (measured 2026-11-29: 5,059 MB of textures + 1,721 MB of render targets
+    # against 5,226 of budget; 18,200 textures waited and NPCs showed black):
+    # let go of idle host copies the title's own slots hold, so the texture
+    # queue admits them again. Slots go null first; a draw remakes the copy
+    # from title memory. A half GiB a pass, so the recovery is quicker.
+    VICTORY_SLOT_EVICT = '1'; VICTORY_SLOT_EVICT_MB = '512'
+    # With the title's own lighting gone (RT off, and three of its wave64
+    # lighting computes still refused), dark interiors render by the ambient
+    # stand-in alone, whose dark-room floor of 0.05 left the prison scenes
+    # near-black. Raise the floor and the ambient level until real lighting
+    # computes translate; the F1 menu keeps the items for live A/B.
+    VICTORY_AMBIENT_LEAST = '0.25'; VICTORY_AMBIENT = '1.0'
 }
 if ($Preset -eq 'performance') {
     # More aggressive relay/card-side work; may increase visual artefacts on some scenes.

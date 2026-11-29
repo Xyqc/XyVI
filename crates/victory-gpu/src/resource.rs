@@ -1,4 +1,4 @@
-//! Heaps, committed and placed resources, and resource sizes.
+﻿//! Heaps, committed and placed resources, and resource sizes.
 //!
 //! Heaps and resources are host memory and a resource's GPU address is its
 //! CPU address, as on the console; textures also get a host copy, and
@@ -2006,7 +2006,7 @@ pub(crate) fn host_made<'a>(
 
 /// Unconditional host-texture floor for a given local VRAM budget (`None` when
 /// the adapter does not report one): up to 2 GiB, capped at a quarter of the
-/// reported budget so 4–6 GiB cards do not bypass the budget check early.
+/// reported budget so 4â€“6 GiB cards do not bypass the budget check early.
 #[cfg(any(windows, test))]
 fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     const MAX_FLOOR: u64 = 2 << 30;
@@ -3485,7 +3485,18 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     if settings.is_none() && !forced {
         return (0, 0);
     }
+    // Why nothing went, said at most once a minute (`VICTORY_WAVE_WHY`-style):
+    // the pass's plan, and, when it asked, what it found (a cut-off before the
+    // idle time reaches into the ring's 2 minutes, or no idle candidate).
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let said = |text: String| {
+        let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n <= 4 || n.is_power_of_two() {
+            tracing::info!(n, "slot eviction: {text}");
+        }
+    };
     static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let mut plan = None;
     let need = match settings {
         _ if forced => u64::MAX,
         Some(((high, low, cap), [budget, used, ..])) => {
@@ -3498,15 +3509,20 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
             EVICTING.store(on, Relaxed);
             SLOT_STATE[0].store(u64::from(on), Relaxed);
+            plan = Some((on, budget, used, high, low));
             need
         }
         None => 0,
     };
     if need == 0 {
+        if let Some((on, budget, used, high, low)) = plan {
+            said(format!("nothing to let go now (evicting {on}, card's used {used} of a budget of {budget}, lines at {high}% and {low}%)"));
+        }
         return (0, 0);
     }
     // Not yet a frame `evict_idle_ms` back: nothing is known idle by its slots.
     let Some(cutoff) = cutoff else {
+        said(format!("asked for {} bytes but the idle time ({evict_idle_ms} ms) reaches past the last 2 minutes of frame points", need >> 20));
         return (0, 0);
     };
     // Held to the end: a texture leaves the table before it is freed, under
@@ -3539,6 +3555,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     }
     drop(all);
     if copies.is_empty() {
+        said(format!("asked for {} bytes but no idle candidate: every texture the title fills was used within the idle time or its copy is held by a list", need >> 20));
         return (0, 0);
     }
     let (slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
