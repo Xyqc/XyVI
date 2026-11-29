@@ -6,6 +6,12 @@ param(
     [ValidateSet('release','diag')][string]$Build = 'release',
     [ValidateSet('quality','balanced','performance','dlaa','off')][string]$Dlss = 'quality',
     [ValidateSet('balanced','performance','fps')][string]$Preset = 'balanced',
+    # The picture the title renders: 1440 = scene and output 2560x1440;
+    # 1080to1440 = the scene renders at 1920x1080 and the title upscales it to
+    # its 1440p output. This laptop's panel is 1920x1080, so the 1080p scene
+    # is the direct-fps pick (1.78x fewer pixels to shade); the upscale pass
+    # and the window's downscale are cheap beside it.
+    [ValidateSet('1440','1080to1440','4k')][string]$Res = '1080to1440',
     [switch]$Preload,
     # Extra VICTORY_* switches for this run, as the base launcher takes them
     # (`-More @{VICTORY_D3D12_DEBUG='1'}`). They override the profile's own.
@@ -58,9 +64,21 @@ $profile = @{
 # (default 4096); on this 6 GB card with textures already past the budget,
 # cap them at 2 GiB so the structures and the textures can share it.
 if ($RT) {
+    # VICTORY_RT=1 is what the play command's gate reads (play.rs zeroes the
+    # three otherwise, even from -More or an old F1 save).
+    # First run of the builder measured 2026-11-29 16:04: ~6 minutes in, after
+    # ~40 builder programs translated and dispatched, the title crashed writing
+    # to null (a partly-working builder's stores reached title memory — the
+    # known "garbage bounds" hazard). Stage the enablement: the builder runs
+    # but VICTORY_BVH_QUARANTINE=1 keeps what its stages store in the host's
+    # copies, never copied back into title memory; the programs that walk the
+    # structures read the host's copies anyway. The screen probes' ray
+    # activation stays off until a quarantined run holds.
+    $profile.VICTORY_RT = '1'
     $profile.VICTORY_BVH_BUILDER = '1'
+    $profile.VICTORY_BVH_QUARANTINE = '1'
     $profile.VICTORY_RT_RESOLVE = '1'
-    $profile.VICTORY_ACTIVATE_RAYS = '1'
+    $profile.VICTORY_ACTIVATE_RAYS = '0'
     $profile.VICTORY_MEMORY_CARD_MB = '2048'
 }
 if ($Preset -eq 'performance') {
@@ -96,7 +114,7 @@ if ($Preset -eq 'performance') {
     $profile.VICTORY_TEXTURE_ROOM_PERCENT = '82'
 }
 $launch = @{
-    Exe = $Exe; Build = $Build; SeriesS = $true; Dlss = $Dlss
+    Exe = $Exe; Build = $Build; SeriesS = $true; Dlss = $Dlss; Res = $Res
     NoFrameGenReady = $true; More = $profile
 }
 # The run's own switches on top of the profile's (a snapshot of the keys:

@@ -287,6 +287,15 @@ if ($settings.VICTORY_MNK -eq '1' -and -not $settings.VICTORY_MNK_BINDINGS) {
         Write-Host "mouse/keyboard on: keys and sensitivity in $bindings"
     }
 }
+# This custom build is deliberately RT-off. Keep old F1 saves and -More from
+# enabling it — unless the run asked for RT (the launcher's -RT passes
+# VICTORY_RT=1; play.rs's gate honours the same switch for the play path).
+if ($settings.VICTORY_RT -ne '1') {
+    $settings.VICTORY_BVH_BUILDER = '0'; $settings.VICTORY_RT_RESOLVE = '0'; $settings.VICTORY_ACTIVATE_RAYS = '0'
+}
+if ($NoFrameGenReady) {
+    $settings.VICTORY_FRAMEGEN = '0'; $settings.VICTORY_FRAMEGEN_X = '0'; $settings.VICTORY_FSR_FRAMEGEN = '0'
+}
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 # For the menu: what it shows as the current choices, where it saves, and how it starts the game again
 # (-More is not carried over a restart from the menu).
