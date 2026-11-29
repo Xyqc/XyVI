@@ -9,7 +9,11 @@ param(
     [switch]$Preload,
     # Extra VICTORY_* switches for this run, as the base launcher takes them
     # (`-More @{VICTORY_D3D12_DEBUG='1'}`). They override the profile's own.
-    [hashtable]$More = @{}
+    [hashtable]$More = @{},
+    # Turn the title's ray-tracing paths on (the BVH builder, the resolve and
+    # the ray activation, with the arenas capped at 2 GiB for this card). Off
+    # by default: the ambient stand-in renders in their place.
+    [switch]$RT
 )
 $launcher = Join-Path $PSScriptRoot 'play-foxhound.ps1'
 if (-not (Test-Path -LiteralPath $launcher)) { throw "Missing launcher: $launcher" }
@@ -48,6 +52,16 @@ $more = @{
     # near-black. Raise the floor and the ambient level until real lighting
     # computes translate; the F1 menu keeps the items for live A/B.
     VICTORY_AMBIENT_LEAST = '0.25'; VICTORY_AMBIENT = '1.0'
+}
+# The ray-tracing paths the profile normally leaves off (-RT: VICTORY_RT=1).
+# The builder's arenas would ask up to VICTORY_MEMORY_CARD_MB of the card
+# (default 4096); on this 6 GB card with textures already past the budget,
+# cap them at 2 GiB so the structures and the textures can share it.
+if ($RT) {
+    $more.VICTORY_BVH_BUILDER = '1'
+    $more.VICTORY_RT_RESOLVE = '1'
+    $more.VICTORY_ACTIVATE_RAYS = '1'
+    $more.VICTORY_MEMORY_CARD_MB = '2048'
 }
 if ($Preset -eq 'performance') {
     # More aggressive relay/card-side work; may increase visual artefacts on some scenes.
