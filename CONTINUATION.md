@@ -163,3 +163,33 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
 - Next: A/B the foxhound's own defaults against the fps preset on the sync
   build (the fps preset was tuned for the old workload), and only then
   fast-forward master.
+
+### Addendum 2 (2026-11-29 evening, prison-gameplay measurements on the sync build)
+- Measured at prologue/prison gameplay (RT off): frame 133-159 ms = preparing
+  77-88 ms (of which card-buffer copies 39-47 ms for 34-42 MB a frame; lists'
+  steps 49-66 ms over 5,900-6,600 refreshes of which ~5,500 known no-ops) +
+  GPU 32-60 ms + copying back 16-20 ms. GPU 60-81 % busy, VRAM 5.7 of 6 GB
+  (93 %, saturated but managed: the texture queue holds 5.5 GB, the
+  first-upload allowance admits faces and UI, new textures wait), system RAM
+  20 GB free, CPU 84 % across 20 logical cores. THE LIMITER IS THE CPU-SIDE
+  SUBMITTING THREAD; RAM is fine.
+- 3,600-6,000 draws a frame is the honest workload (the old base bought its
+  18 fps by dropping the lighting and effect programs).
+- 408-416 draws a frame are dropped with "0 being made": four compute
+  programs refuse every form (0x71883e40620a567a, 0x34992f2b65a789a5,
+  0x7168dd781ca7efb9, 0x6b82bc7d22016cb5 - "no wave32 lowering for this
+  wave64 program", not even the wave-wide fallback; they need upstream's
+  half-meets machinery generalized beyond the one defrag program). The
+  missing minimap may be among their draws; not confirmed.
+- Open PRs checked against main: #318 (no-op refresh batching) and #285
+  (lock-free indirect signatures) are ALREADY IN main in better forms
+  (thread-local 'static signature cache; has_pending fast path; the Copied
+  redesign). #315 explains the RT watchdog crash (title watchdog at 30 s,
+  stores to +0x23cf683 - the site we disassembled) and adds a first-600-
+  frames uncapped rule; main's 3 s cap alone did not save the RT runs - the
+  stall is the pipeline-make queue depth behind the loading burst. RT parked
+  until that is fixed.
+- Config for the next run: keep RT off + fps preset + 1080p +
+  VICTORY_INDIRECT_MERGE=1, and add VICTORY_CARD_BUFFERS_MIN_MB=1 (the log's
+  own hint: skips the sub-1 MiB buffer copies that cost the submitting
+  thread 39-47 ms a frame; the card reads title memory directly instead).
