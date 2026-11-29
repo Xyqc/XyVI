@@ -166,6 +166,15 @@ foreach ($k in $menu.Keys) {
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
 }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+# This custom build is deliberately RT-off. Keep old F1 saves and -More from
+# enabling it — unless the run asked for RT (the launcher's -RT passes
+# VICTORY_RT=1; play.rs's gate honours the same switch for the play path).
+if ($settings.VICTORY_RT -ne '1') {
+    $settings.VICTORY_BVH_BUILDER = '0'; $settings.VICTORY_RT_RESOLVE = '0'; $settings.VICTORY_ACTIVATE_RAYS = '0'
+}
+if ($NoFrameGenReady) {
+    $settings.VICTORY_FRAMEGEN = '0'; $settings.VICTORY_FRAMEGEN_X = '0'; $settings.VICTORY_FSR_FRAMEGEN = '0'
+}
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 # For the menu: what it shows as the current choices, where it saves, and how it starts the game again
 # (-More is not carried over a restart from the menu).
@@ -196,11 +205,7 @@ if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; exit 1 }
 # relative path would not be found (the check above looks from the folder the launcher was started in).
 $Exe = (Resolve-Path -LiteralPath $Exe).ProviderPath
 # Switches left over in this window are cleared; path settings stay (victory.toml gives them otherwise).
-<<<<<<< HEAD
-$paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR'
-=======
 $paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR', 'VICTORY_DSTORAGE_LOG', 'VICTORY_WAVE_WHY', 'VICTORY_D3D12_DEBUG', 'VICTORY_D3D12_GBV'
->>>>>>> 93af65a (Fix cutscene TDR (revert wave-wide default); debug-layer diagnostics; fps preset from measured breakdown)
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 
