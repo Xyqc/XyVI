@@ -38,7 +38,7 @@ if (-not ($adapterNames | Where-Object { $_ -match 'RTX\s*3060\s*Laptop\s*GPU' }
     throw "This profile requires an NVIDIA GeForce RTX 3060 Laptop GPU; detected: $found"
 }
 
-$more = @{
+$profile = @{
     # Keep hardware ray tracing and frame generation completely off on this 6 GB profile.
     VICTORY_BVH_BUILDER = '0'; VICTORY_RT_RESOLVE = '0'; VICTORY_ACTIVATE_RAYS = '0'
     VICTORY_FRAMEGEN = '0'; VICTORY_FRAMEGEN_X = '0'; VICTORY_FSR_FRAMEGEN = '0'
@@ -68,31 +68,31 @@ if ($RT) {
     # three otherwise, even from -More or an old F1 save).
     # First run of the builder measured 2026-11-29 16:04: ~6 minutes in, after
     # ~40 builder programs translated and dispatched, the title crashed writing
-    # to null (a partly-working builder's stores reached title memory — the
+    # to null (a partly-working builder's stores reached title memory â€” the
     # known "garbage bounds" hazard). Stage the enablement: the builder runs
     # but VICTORY_BVH_QUARANTINE=1 keeps what its stages store in the host's
     # copies, never copied back into title memory; the programs that walk the
     # structures read the host's copies anyway. The screen probes' ray
     # activation stays off until a quarantined run holds.
-    $more.VICTORY_RT = '1'
-    $more.VICTORY_BVH_BUILDER = '1'
-    $more.VICTORY_BVH_QUARANTINE = '1'
+    $profile.VICTORY_RT = '1'
+    $profile.VICTORY_BVH_BUILDER = '1'
+    $profile.VICTORY_BVH_QUARANTINE = '1'
     # Upstream fix 1788f11: the builder's compacted sizes reach the title's
     # copies, so the title's read-backs see real sizes. Measured 2026-11-29:
     # without this, the title's builder-driver thread crashed writing to null
     # (title image +0x23cf683) about six minutes in, with and without the
     # quarantine - it was computing on sizes that never reached it.
-    $more.VICTORY_BVH_SIZE_COPY = '1'
-    $more.VICTORY_RT_RESOLVE = '1'
-    $more.VICTORY_ACTIVATE_RAYS = '0'
-    $more.VICTORY_MEMORY_CARD_MB = '2048'
+    $profile.VICTORY_BVH_SIZE_COPY = '1'
+    $profile.VICTORY_RT_RESOLVE = '1'
+    $profile.VICTORY_ACTIVATE_RAYS = '0'
+    $profile.VICTORY_MEMORY_CARD_MB = '2048'
 }
 if ($Preset -eq 'performance') {
     # More aggressive relay/card-side work; may increase visual artefacts on some scenes.
-    $more.VICTORY_RELAY = '2'
-    $more.VICTORY_CARD_STEPS = '2'
-    $more.VICTORY_TEXTURE_NO_WAIT = '1'
-    $more.VICTORY_TEXTURE_ROOM_PERCENT = '86'
+    $profile.VICTORY_RELAY = '2'
+    $profile.VICTORY_CARD_STEPS = '2'
+    $profile.VICTORY_TEXTURE_NO_WAIT = '1'
+    $profile.VICTORY_TEXTURE_ROOM_PERCENT = '86'
 } elseif ($Preset -eq 'fps') {
     # CPU-bound relief measured on this laptop (2026-11-29 cutscene/prison run:
     # preparing 140 ms of a 200 ms frame, GPU only 33-41 ms, the card idle 49 ms):
@@ -101,31 +101,33 @@ if ($Preset -eq 'performance') {
     # list calls (the 12/8/6 tier was a proposal, never A/B'd here). Relay and card
     # steps stay at the balanced values that avoid the known stage-2 skinned-mesh
     # issue.
-    $more.VICTORY_RELAY = '1'
-    $more.VICTORY_CARD_STEPS = '0'
-    $more.VICTORY_TEXTURE_NO_WAIT = '1'
-    $more.VICTORY_TEXTURE_CATCHUP = '1'
-    $more.VICTORY_TEXTURE_ROOM_PERCENT = '82'
-    $more.VICTORY_THIN_THREADS = '16'
-    $more.VICTORY_UNDER_THREADS = '8'
-    $more.VICTORY_LAND_THREADS = '6'
+    $profile.VICTORY_RELAY = '1'
+    $profile.VICTORY_CARD_STEPS = '0'
+    $profile.VICTORY_TEXTURE_NO_WAIT = '1'
+    $profile.VICTORY_TEXTURE_CATCHUP = '1'
+    $profile.VICTORY_TEXTURE_ROOM_PERCENT = '82'
+    $profile.VICTORY_THIN_THREADS = '16'
+    $profile.VICTORY_UNDER_THREADS = '8'
+    $profile.VICTORY_LAND_THREADS = '6'
 } else {
     # Balanced: wait for complete texture refreshes, avoid the known stage-2
     # skinned-mesh issue, and drain large texture backlogs sooner. Catch-up is
     # activated only for 1,024+ queued slots; residency pressure still bounds bytes.
-    $more.VICTORY_RELAY = '1'
-    $more.VICTORY_CARD_STEPS = '0'
-    $more.VICTORY_TEXTURE_NO_WAIT = '0'
-    $more.VICTORY_TEXTURE_CATCHUP = '1'
-    $more.VICTORY_TEXTURE_ROOM_PERCENT = '82'
+    $profile.VICTORY_RELAY = '1'
+    $profile.VICTORY_CARD_STEPS = '0'
+    $profile.VICTORY_TEXTURE_NO_WAIT = '0'
+    $profile.VICTORY_TEXTURE_CATCHUP = '1'
+    $profile.VICTORY_TEXTURE_ROOM_PERCENT = '82'
 }
 $launch = @{
     Exe = $Exe; Build = $Build; SeriesS = $true; Dlss = $Dlss; Res = $Res
-    NoFrameGenReady = $true; More = $more
-}
-# The run's own switches on top of the profile's (a snapshot of the keys:
+    NoFrameGenReady = $true; More = $profile
+}# The run's own switches on top of the profile's (a snapshot of the keys:
 # enumerating a literal's Keys live can throw "collection was modified").
-foreach ($k in @($More.Keys)) { $more[$k] = [string]$More[$k] }
+# ($More into $profile: the profile's table was renamed $more -> $profile
+# because PowerShell variables are case-insensitive and $more was the same
+# variable as this $More parameter - it wiped -More before the merge.)
+foreach ($k in @($More.Keys)) { $profile[$k] = [string]$More[$k] }
 if ($Preload) { $launch.Preload = $true }
 & $launcher @launch
 exit $LASTEXITCODE
