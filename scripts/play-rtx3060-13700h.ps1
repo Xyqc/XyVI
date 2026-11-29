@@ -77,6 +77,12 @@ if ($RT) {
     $profile.VICTORY_RT = '1'
     $profile.VICTORY_BVH_BUILDER = '1'
     $profile.VICTORY_BVH_QUARANTINE = '1'
+    # Upstream fix 1788f11: the builder's compacted sizes reach the title's
+    # copies, so the title's read-backs see real sizes. Measured 2026-11-29:
+    # without this, the title's builder-driver thread crashed writing to null
+    # (title image +0x23cf683) about six minutes in, with and without the
+    # quarantine - it was computing on sizes that never reached it.
+    $profile.VICTORY_BVH_SIZE_COPY = '1'
     $profile.VICTORY_RT_RESOLVE = '1'
     $profile.VICTORY_ACTIVATE_RAYS = '0'
     $profile.VICTORY_MEMORY_CARD_MB = '2048'
