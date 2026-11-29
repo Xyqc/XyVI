@@ -42,8 +42,13 @@ fn constrained() -> MutexGuard<'static, Vec<Registration>> {
     CONSTRAINED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// How long the console lets suspend routines run before it ends the title.
-const SUSPEND_DEADLINE: Duration = Duration::from_secs(1);
+/// How long the title's suspend routines (its close-time save included) get
+/// before the layer ends it anyway: VICTORY_SUSPEND_SECS, else this default.
+/// The console's one second cut this title's suspend off mid-work ("title
+/// did not finish suspending in time", 2026-11-29); a console gives a game
+/// real time to save here. The routines still end the wait the moment they
+/// finish, so a quick suspend costs nothing.
+const SUSPEND_DEADLINE_DEFAULT: u64 = 30;
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
@@ -617,7 +622,11 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         finish("title suspended");
     });
     std::thread::spawn(move || {
-        std::thread::sleep(SUSPEND_DEADLINE);
+        let secs = std::env::var("VICTORY_SUSPEND_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(SUSPEND_DEADLINE_DEFAULT);
+        std::thread::sleep(Duration::from_secs(secs));
         late("title did not finish suspending in time");
     });
 }
