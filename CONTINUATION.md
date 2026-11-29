@@ -133,3 +133,33 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   1080p, the title upscales to its 1440p output.
 - Enter on the app window is needed to leave the intro (the user drives it
   or the agent sends it with SendKeys after the window appears).
+
+### Addendum to checkpoint 7 (2026-11-29 evening, live findings on the sync build)
+- The user reached prologue gameplay on the sync build (RT fully off) and
+  CONFIRMED THE LIGHTING IS FIXED - the title's own lighting computes now
+  translate and run (upstream main's wave64 machinery; no ray tracing
+  needed for it). That was the #1 complaint (dark interiors, black NPCs).
+- The -More parameter of scripts/play-rtx3060-13700h.ps1 NEVER worked:
+  PowerShell variables are case-insensitive, so the profile's local table
+  `$more` was the same variable as the `$More` parameter and line 41's
+  `$more = @{...}` wiped the caller's -More before the merge. Renamed the
+  profile table to `$profile` (commit 84e64c0). Every switch measured
+  before this fix came from the profile's own table; -More now really
+  overrides.
+- The builder crash site decoded: title image +0x23cf683 is a deliberate
+  abort (`mov dword ptr [0], 0x21`), reached through a virtual call on a
+  stack-local function object (`call [rsi]`) - an unset callback. All four
+  RT runs crashed there at 5:51-6:58, builder running or not, on our old
+  base AND on upstream main + our commits (run 173223's predecessor). The
+  resolve-only isolate (BVH=0, RT_RESOLVE=1) is running now to bisect
+  which of the two flag groups the title reacts to.
+- RT-off control on the sync build: stable 7+ minutes, zero crashes,
+  loading 45-55 fps, cutscene ~59 fps, prologue gameplay ~8-10 fps
+  (submitting thread preparing 103-114 ms/frame: lists' steps 40-52 ms of
+  5,557 refreshes/frame, waiting for flights 35-38 ms; 2,806 indirect
+  executions and 29,448 thin-translated list calls per frame). The old
+  base's 18 fps was buying its speed by dropping the lighting programs
+  the sync build now runs.
+- Next: A/B the foxhound's own defaults against the fps preset on the sync
+  build (the fps preset was tuned for the old workload), and only then
+  fast-forward master.
