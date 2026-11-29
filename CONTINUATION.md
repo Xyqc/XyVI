@@ -82,3 +82,54 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
 1. **Prison observation with slot eviction + fps preset**: watch sweeps start when cutscene textures go cold; NPCs/textures in the prison; frame-line breakdown.
 2. **CPU-bound gameplay** (preparing ~120-140 ms vs GPU 33-41 ms, card idle 40-44%): the refresh work (~6,000/frame at ~90% copying nothing) is the largest CPU item; candidates are a cheaper change test (fingerprint the unchanged pieces) or the performance preset's card steps with eviction guarding the texture side. A/B after the prison observation.
 3. **The 3 wave64 rejects**: new lowering machinery (LDS meetings for lane-branched access / wave-local for LDS programs).
+## Checkpoint 7 (this commit): upstream sync - the RT builder crash root-caused to the 1,887-commit gap
+
+### What happened (measured)
+- 2026-11-29 16:04, 16:16, 16:57: three RT runs (VICTORY_BVH_BUILDER=1) crashed
+  identically ~6-7 minutes in, during the loading screen's structure-build
+  phase: title thread, `0xc0000005` write to null at title image +0x23cf683,
+  same rcx (0x90024c348) every time. With stores quarantined, without them,
+  and with upstream 1788f11's VICTORY_BVH_SIZE_COPY=1: same crash.
+- The last run's log showed the builder at full work when it crashed: 10,673
+  build dispatches and 463.5 ms of builder time in one frame, 317 MB of
+  arenas, 464 packed structures - and 0.0 results brought back (quarantine).
+  The title's builder-driver thread reads builder output either way; ours is
+  1,887 commits old, and upstream rebuilt this machinery to work
+  (docs/fork-ray-tracing.md there: "with VICTORY_BVH_BUILDER=1 rooms get
+  their indirect light, runs light-10, light-11, n19").
+- fps was 280-350 while loading; the crash is not a performance limit, it is
+  a correctness gap in the old builder support code.
+
+### Cherry-picked from upstream today (validated: shader 300+0, gpu 462+0)
+- 532127a s_min/s_max set SCC to their comparison.
+- a38716d over budget: admit a first upload into a free range that exists
+  now (first-upload allowance, VICTORY_TEXTURE_FIRST_UPLOAD_MB) + settle the
+  targets' reserve at a quarter of its cap (upstream's measured black-faces
+  fix from an 8 GB laptop run).
+- 1794979 a program's constant table starts after its instructions.
+- 42aa872 guard one-source quad broadcasts in divergent pixels (grafted
+  quad_read_guarded + lane_bit_of + the half-meets toggle the auto-merge
+  referenced; dropped two tests that encode upstream-only refusals).
+- 3b86450 lower addresses with two computed terms (dynamic2 landed).
+- 1788f11 builder compacted sizes reach the title's copies
+  (VICTORY_BVH_SIZE_COPY, off by default; on with -RT in the launcher).
+
+### The sync (branch sync-upstream, worktree ..\VIctory-NVIDIA-sync)
+- upstream/main (e1f2eb6, 2026-11-29) + our five launcher/profile commits
+  replayed: 93af65a (fps preset, debug layer, env-cleanup paths; its
+  wave-wide default revert superseded by upstream's half-meets/defrag
+  machinery), a928f34 (slot-evict why-nothing diagnostics merged into
+  upstream's tuple-returning slot_evict; ambient floor), cf8ed11 (-RT gate
+  in play.rs), 50a7211 (RT staged + quarantine + 1080p -Res passthrough),
+  cfabf6e (SIZE_COPY with -RT).
+- Tests on the sync: victory-gpu 589/0, victory-shader 395/0. Release built.
+- The wave64 lighting port (3 refused computes) is upstream main's own
+  machinery now; the wave64-lighting branch work is a fallback.
+
+### Launcher switches that matter now
+- -RT: builder + quarantine + SIZE_COPY + resolve, ray activation still off
+  (stage it after a held run), arenas capped at 2 GiB for the 6 GB card.
+- -Res 1080to1440 default (the panel is 1920x1080): the scene renders
+  1080p, the title upscales to its 1440p output.
+- Enter on the app window is needed to leave the intro (the user drives it
+  or the agent sends it with SendKeys after the window appears).
