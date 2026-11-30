@@ -65,6 +65,12 @@ $profile = @{
     # A block goes back to the card only when it is empty, and smaller ones
     # empty out more often on a card over its budget.
     VICTORY_TEXTURE_BLOCK_MB = '16'
+    # The particle atlases (1-8 MB) are admitted past the room line like the
+    # tiny textures are: the gray stand-in (0x80 in the alpha too) shows
+    # through the particles' blend as translucent white squares while their
+    # atlas waits - the user's car-cutscene squares. The 256 MB small-texture
+    # cap (VICTORY_SMALL_TEXTURE_CAP_MB) bounds the total.
+    VICTORY_SMALL_TEXTURE_KB = '1024'
 }
 # The ray-tracing paths the profile normally leaves off (-RT: VICTORY_RT=1).
 # The builder's arenas would ask up to VICTORY_MEMORY_CARD_MB of the card
