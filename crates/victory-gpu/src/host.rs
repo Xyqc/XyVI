@@ -560,6 +560,22 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+/// Everything the host has in the air lands before a private queue's work
+/// runs (`before_send`; the neutral stand-ins are made early, when little
+/// runs). `VICTORY_WAIT_RESIDENT=0`: not waited for here either.
+pub(crate) fn before_send(queue: &ID3D12CommandQueue) {
+    if !wait_resident() {
+        return;
+    }
+    loop {
+        let (started, finished) = submissions();
+        if started <= finished {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
