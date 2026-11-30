@@ -982,6 +982,19 @@ const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 
 /// Slots with no host texture at all admitted just over the 72% room line.
 pub(crate) static HEAP_TEXTURES_FIRST_FULL: AtomicU64 = AtomicU64::new(0);
+/// Tiny textures admitted while the card is past the room line even when the
+/// first-upload window is spent: their total is bounded by their own
+/// smallness, and holding them back is what showed white eyes in cutscenes
+/// (2026-11-30). Counted here; logged every 250th.
+pub(crate) static HEAP_TEXTURES_SMALL_FULL: AtomicU64 = AtomicU64::new(0);
+/// The size under which a texture is tiny: `VICTORY_SMALL_TEXTURE_KB`, 64
+/// by default; 0 leaves them held as before.
+fn small_texture_kb() -> usize {
+    static KB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *KB.get_or_init(|| {
+        std::env::var("VICTORY_SMALL_TEXTURE_KB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64)
+    })
+}
 
 /// First uploads are bounded in one window so a whole frame of faces cannot
 /// commit together. The room check charges the texture's actual bytes: a
@@ -3790,20 +3803,38 @@ impl State {
                         // ceiling. The window bounds the total per 5 s.
                         && first_upload_reserve(reserve, memory, reserve);
                     if !first_upload {
-                        refused += 1;
-                        outcome(slot_outcome::HELD);
-                        if full_card_pass() {
-                            // Held back for the frames of about four seconds
-                            // (`most`), or until the card has room; the pass
-                            // goes on, within a count that bounds one pass.
-                            tells.tell(index, write, Told::Held(frame + most));
-                            if refused > 1024 {
+                        // Tiny textures (eyes, small details) are admitted
+                        // even when the first-upload window is spent: their
+                        // total is bounded by their own smallness, and
+                        // holding them back is what showed white eyes in
+                        // cutscenes (2026-11-30). `VICTORY_SMALL_TEXTURE_KB`,
+                        // 64 by default; 0 leaves them held as before.
+                        if small_texture_kb() > 0 && reserve <= (small_texture_kb() << 10) as u64 {
+                            let n = HEAP_TEXTURES_SMALL_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n == 1 || n.is_multiple_of(250) {
+                                tracing::info!(
+                                    so_far = n,
+                                    slot = index,
+                                    bytes = reserve,
+                                    "a tiny texture was admitted past the room line with the window spent (the white-eye fix)"
+                                );
+                            }
+                        } else {
+                            refused += 1;
+                            outcome(slot_outcome::HELD);
+                            if full_card_pass() {
+                                // Held back for the frames of about four seconds
+                                // (`most`), or until the card has room; the pass
+                                // goes on, within a count that bounds one pass.
+                                tells.tell(index, write, Told::Held(frame + most));
+                                if refused > 1024 {
+                                    break;
+                                }
+                            } else if refused > 256 {
                                 break;
                             }
-                        } else if refused > 256 {
-                            break;
+                            continue;
                         }
-                        continue;
                     }
                     let n = HEAP_TEXTURES_FIRST_FULL.fetch_add(1, Ordering::Relaxed) + 1;
                     if n == 1 || n.is_multiple_of(250) {

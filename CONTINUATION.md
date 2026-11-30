@@ -457,3 +457,33 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   swap chain and depth twins fit easily) - together ~390 MB more texture
   room before the queue holds back, so cutscene details and updates arrive
   sooner. The next cutscene run judges the eyes and the background details.
+
+### Addendum 13 (2026-11-30 early afternoon, the room-knob A/B judged; the small-texture fix)
+- The A/B run (log 124752) judged: VICTORY_TEXTURE_ROOM_PERCENT=86 +
+  VICTORY_CARD_ROOM_FOR_TARGETS_MB=512 fixed the white eyes (the user
+  confirms) but sank the fps to 1.9-4.6 and blurred distant parts: the line
+  rose and BOTH reserves went to 0 (the override zeroes the computed
+  reservation), so the texture pool grew 2,295 -> 6,187 MB past the card's
+  5,226 budget and the residency thrashed (new card memory waited 16,071 ms
+  in the run, the longest 40.8 ms; the submitting thread waited for the card
+  up to 325 ms). The over-admission was the disease, not the cure. The
+  knobs are dropped; the working configuration is the 82% line with the
+  computed reserves.
+- The proper fix, code: the pass held back (outcome HELD) every texture
+  that missed both the re-upload rule and the per-5-second first-upload
+  window; tiny textures - eyes, small details - paid that too, and held
+  back updates show their stale bytes (the white eyes). draw.rs now admits
+  tiny textures in that fall-through regardless of the window: their total
+  is bounded by their own smallness, so the pool stays at budget. Counted
+  in HEAP_TEXTURES_SMALL_FULL, logged every 250th; VICTORY_SMALL_TEXTURE_KB
+  (default 64 KB; 0 restores the hold).
+- gpu tests 595 green, the exe rebuilt. The next run: the standard recipe
+  (no room overrides) with this fix baked in - the eyes should stay fixed
+  AND the fps should return to the integrated tree's 9.2-11.7.
+- The memory-relief chain stands at two of five links (gaps + lazy, inert
+  by default, tests green); the remaining three (c00ff464, 330d1c27,
+  1b4b6cd4) rewrite make_card_work three generations deep and are a
+  dedicated session. The GDKX note: D3D12 residency priorities
+  (ID3D12Device1::SetResidencyPriority, the SDK's d3d12.h) are the system's
+  own distance-like eviction preference - a possible later lever for
+  keeping visible textures resident while the driver pages the rest.
