@@ -515,3 +515,23 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
 - The numbers agree with the user's distance intuition: what the title
   draws near needs to be resident; what it streams far may page. The next
   run carries VICTORY_RESIDENCY_PRIORITY=1 on the standard recipe.
+
+### Addendum 15 (2026-11-30, the residency-priority call crashed; reverted)
+- The run with VICTORY_RESIDENCY_PRIORITY=1 lost the device at frame 4
+  (0x887A0001 invalid call, the removed reason says; the last thing in
+  flight was a pooled texture being made ready, slot 30, a 3 MiB piece) -
+  the only difference from the clean run was this switch, so the
+  SetResidencyPriority call at the texture's creation is the crash: on a
+  resource whose heap was created not-resident, called immediately after
+  CreatePlacedResource, the runtime refuses it. The follow-up needs the
+  diagnostics build (VICTORY_D3D12_DEBUG=1) to name the invalid parameter,
+  and likely a call ordering where the resource is resident first - a
+  dedicated session. Reverted here (8ada22c1 -> ff2cea49); the helper stays
+  in host.rs, inert.
+- The state that stands: the small-texture admission (the white-eye fix,
+  verified by the user) + the room knobs back at 82% line with computed
+  reserves, and the fps class the integrated tree measured (9.2-11.7).
+  The 3-4 fps of the 130732 run is the pool over the card's budget with
+  the system's blind demotion - the open lever without the crash: the
+  memory-relief chain's remaining three links, or the priority call done
+  right under the debug layer.
