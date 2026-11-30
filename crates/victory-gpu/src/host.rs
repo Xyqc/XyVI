@@ -424,6 +424,13 @@ pub(crate) fn with_copy_queue_sync(
 }
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
+/// The async make (`ID3D12Device3::EnqueueMakeResident`, the GDKX
+/// reference's residency flags): the driver schedules its evictions
+/// without holding its residency lock across a synchronous
+/// `MakeResident` — which "waits for the system to evict first", over a
+/// second near the card's budget (pool.rs) — so several threads' makes
+/// queue and each waits its own fence
+/// (`VICTORY_RESIDENT_ASYNC=0`: the synchronous call, as before).
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
@@ -431,7 +438,11 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     let started = std::time::Instant::now();
     let object: ID3D12Pageable = object.cast()?;
     // SAFETY: a live heap or resource of the device's.
-    let made = unsafe { device.MakeResident(&[Some(object)]) };
+    let made = if resident_async() {
+        resident_async_make(device, &object)
+    } else {
+        unsafe { device.MakeResident(&[Some(object)]) }
+    };
     let us = started.elapsed().as_micros() as u64;
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
@@ -447,6 +458,52 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
         );
     }
     made
+}
+
+/// Whether a make of memory resident is submitted to the device's
+/// residency queue and waited for on its fence
+/// (`VICTORY_RESIDENT_ASYNC`, on unless 0).
+fn resident_async() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENT_ASYNC").is_none_or(|v| v != "0"))
+}
+
+/// [`resident`]'s async half: the pageable queued on the device's
+/// residency queue with its own fence, and the fence waited for (the
+/// calling thread still returns only when the memory is resident; the
+/// fence and event are the process's one, under this lock, as the
+/// aside's copy queue above).
+fn resident_async_make(device: &ID3D12Device, object: &ID3D12Pageable) -> windows::core::Result<()> {
+    struct Aside(ID3D12Fence, HANDLE, u64);
+    // SAFETY: D3D12 objects are free-threaded; the event is ours alone.
+    unsafe impl Send for Aside {}
+    static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
+    let device3: ID3D12Device3 = device.cast()?;
+    let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+    let value = match aside.as_mut() {
+        Some(aside) => {
+            aside.2 += 1;
+            aside.2
+        }
+        None => {
+            // SAFETY: the device is live; a fence and an event of ours.
+            let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }?;
+            let event = unsafe { CreateEventW(None, false, false, None) }?;
+            *aside = Some(Aside(fence, event, 1));
+            1
+        }
+    };
+    let Aside(fence, event, _) = aside.as_ref().unwrap();
+    // SAFETY: the device, the fence and the pageable are live.
+    unsafe { device3.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &[Some(object.clone())], fence, value) }?;
+    // SAFETY: the fence and event are ours, live while the lock is held.
+    unsafe {
+        if fence.GetCompletedValue() < value {
+            fence.SetEventOnCompletion(value, *event)?;
+            WaitForSingleObject(*event, INFINITE);
+        }
+    }
+    Ok(())
 }
 
 /// Times, microseconds and the longest of [`resident`].
