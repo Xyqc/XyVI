@@ -1087,3 +1087,46 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   refuses them after - the gap is inside widen/meet (Addendum 33).
 - The preload continues (1,000 of 88,610 at the last read; 4.5-9 h);
   the check-backs at 22:14 and 00:27.
+
+### Addendum 36 (2026-11-30, the save rollback: root-caused to a dormant save system, instrumented)
+- THE USER'S REPORT: the fishing-mission progress (the cutscenes
+  cleared) was lost - the next run put them back at the cafe and the
+  prison cutscene.
+- THE EVIDENCE: across ~15 sessions today, the title NEVER wrote a
+  save: zero "update opened"/"blob written"/"writing a version"/
+  "update committed" lines (the write-path instrumentation exists and
+  would have fired); the save containers' files are untouched since
+  Nov 29 20:33 (Player v5); SARC0015 sits at v1 (Nov 28 20:14). The
+  only file the title wrote today was a telemetry cache.
+- THE SUSPEND IS NOT THE WRITER EITHER: today's suspends gave the
+  routines the 30 s budget, but they returned in 157 ms (12:54:41.868
+  -> 12:54:42.025) without a single save call; yesterday's 22:02
+  session was cut at 1 s by the old harsh deadline
+  ("did not finish suspending in time"). Upstream issue #3847
+  ("Game progress is not saved after restarting the game", created
+  today 09:13) is the SAME defect, open, unfixed - its reporter saw
+  the checkpoints work in-session and vanish across restarts.
+- THE TITLE READS ITS SAVES EVERY RUN (21 opens, 21 blob-reads) - the
+  provider initializes and the containers enumerate; the WRITE family
+  (create_update/write_blob/delete_blob/submit, all in the vtable at
+  0xb8-0xe8) is never entered; the quota (sync and async) is never
+  asked; the container enumeration is never asked again after boot.
+- THE TITLE HAS NO FLAT XGameSaveFiles IMPORTS (the exe scanned: no
+  XGameSaveFilesGetFolderWithUiAsync/Result/GetRemainingQuota, no
+  XGameSaveCreateContainer - the save family runs through the runtime
+  OBJECT's vtable, which we answer). The GDK's guidance says titles
+  should use XGameSaveFiles (the file-based saves); this title (2026)
+  uses the XGameSave object - and its write side never engages.
+- INSTRUMENTED (b781dec9, hle 200 green): the provider initialize
+  (sync+async) logs the SCID the title asks for, the quota (async) and
+  the enumerate-containers log their asks, and each suspend routine
+  logs its begin/end with the milliseconds. The NEXT RUN names which
+  save call the title makes or skips.
+- The mnk sampler's focus failure returned Some(empty pad), shadowing
+  the stand-in's synthetic path in the tests (the 3 gameinput tests
+  red since the shipped-profile default) - it returns None now; the
+  real session's behavior is identical (the stand-in answers the same
+  zeros), the tests green again (hle 200).
+- NOT the user's saves being unreadable: the reads succeed every run -
+  the save system's WRITE side is dormant in the title under this
+  emulation. The user's last good checkpoint remains Nov 29 20:33's.
