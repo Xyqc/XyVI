@@ -261,8 +261,17 @@ fn merged(a: PadState, b: PadState) -> PadState {
 /// until the pad was off again. It also keeps a pad the host lists twice (its
 /// own slot and a remapper's) from being two players.
 fn one_pad() -> bool {
-    std::env::var_os("VICTORY_ONE_PAD").is_none_or(|v| v != "0")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ONE_PAD").is_none_or(|v| v != "0"))
 }
+
+/// The per-reading pad trace (the aim-hold diagnostic;
+/// `VICTORY_GAMEPAD_LOG=1`).
+fn gamepad_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GAMEPAD_LOG").is_some_and(|v| v == "1"))
+}
+
 
 #[repr(C)]
 struct Table<const N: usize>([*const (); N]);
@@ -634,6 +643,20 @@ impl State {
         if let Some(value) = value
             && (!was || slot.history.back().is_none_or(|r| r.value != value))
         {
+            // The per-reading pad trace (`VICTORY_GAMEPAD_LOG=1`): what the
+            // pad sent, on each change - the aim-hold class needs this.
+            if let Value::Pad(p) = &value
+                && gamepad_log()
+            {
+                tracing::info!(
+                    slot = index,
+                    buttons = format!("{:b}", p.buttons),
+                    lt = format!("{:.0}", p.left_trigger * 255.0),
+                    rt = format!("{:.0}", p.right_trigger * 255.0),
+                    sticks = format!("{:.0},{:.0},{:.0},{:.0}", p.left_x, p.left_y, p.right_x, p.right_y),
+                    "VICTORY_GAMEPAD_LOG: a pad reading changed"
+                );
+            }
             slot.sequence += 1;
             if slot.history.len() == HISTORY {
                 slot.history.pop_front();

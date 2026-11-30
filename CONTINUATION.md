@@ -657,3 +657,37 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   (the audio tracks the game's clock), and the input trace (the
   gameinput log showed device-level lines only; the per-reading logging
   needs adding to gameinput.rs for the aim-hold report).
+
+### Addendum 22 (2026-11-30, the COULDN'T LOAD fixed and verified; the wall re-measured)
+- The COULDN'T LOAD was my #3780 port's `before_send`: the new base's
+  private-queue sync written as a spin on the host's in-flight
+  submissions - with the relay running, submissions are always ahead, so
+  the load thread spun until the title gave up. The save layer was
+  innocent (SARC0015 opened, the 249,336-byte checkpoint read cleanly on
+  both attempts; the layer logs named it). Removed the call - this
+  base's original stand-in order (a private copy queue, its fence waited
+  locally) never needed it. Fixed at f6f2bbcc.
+- Verified live (log victory-nvidia-20261130-160305.log): the checkpoint
+  read at 08:06:02 and the world BUILT (frame times jumped to 71-97 ms
+  medians during the build; the broken run's menu sat at 17 ms and died
+  instead). The user's save loads again.
+- #3780 fps cost ruled out: `neutral_of` caches each kind's stand-in in
+  a OnceLock (made once per process; 4 tiny copies total). The
+  end-state comparison against the pre-port run:
+  - 15:18 run (before #3780), end: 6.4 fps, pool 6,415 MB total (5,787
+    in use), 2,785 MB in texture copies, copies 47.1 ms/frame.
+  - this run (after #3780 + the load fix), latest: 5.6 fps, pool 6,250
+    MB total (5,572 in use), 2,751 MB in texture copies, copies 53.2
+    ms/frame.
+  The same class, the pool slightly smaller - the port is fps-neutral.
+  The 9.2-11.7 numbers come from lighter moments; this fully-streamed
+  scene is the wall: the working set exceeds the card, the driver
+  demotes blindly, and the slot evictor finds no idle candidates during
+  active play (its log: "nothing to let go now, evicting false").
+- The gameinput per-reading pad trace is in (the aim-hold diagnostic):
+  each pad-reading change logs slot/buttons/triggers/sticks under
+  `VICTORY_GAMEPAD_LOG=1` (gameinput.rs `gamepad_log()`, hooked in the
+  `update` fn where readings are recorded on change - naturally
+  bounded). Next run carries it.
+- Queued next: the audio-sync work (apu.rs/xaudio2.rs), then the
+  aim-hold diagnosis from the next run's per-reading trace.
