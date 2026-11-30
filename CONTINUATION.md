@@ -1152,3 +1152,4 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
 - The instrumented build is pre-built (the exe 21:26:33); the workspace
   suite reruns now that the lock is free. The game is NOT launched
   (the user's instruction) - the launch waits for the go.
+- The FULL WORKSPACE SUITE ran green after the exe lock released (27 suites, zero failures: gpu 599, shader 395, hle 200, the rest ~300) - the day's tree is certified end to end. The instrumented exe is pre-built (21:26:33); the game launch waits for the user's go.
