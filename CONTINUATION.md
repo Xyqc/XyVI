@@ -487,3 +487,31 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   (ID3D12Device1::SetResidencyPriority, the SDK's d3d12.h) are the system's
   own distance-like eviction preference - a possible later lever for
   keeping visible textures resident while the driver pages the rest.
+
+### Addendum 14 (2026-11-30 afternoon, the white-eye fix verified; the pool's residency is the wall)
+- The verification run (log 130732): the white-eye fix works as designed -
+  31,500+ tiny textures admitted past the line with the window spent (their
+  logged bytes 4,096-12,288), and the user confirms the cutscene eyes are
+  fixed.
+- The fps fell to 3-5 in this run anyway, and the run's own record says
+  why: the texture pool grew to 6,411 MB of LIVE placed textures against
+  the card's 5,226 budget, and the budget only fell (5,007 -> 4,379) in the
+  run's last seconds, after the fps was already low. The driver's own
+  demotion, blind to what matters, thrashed (the GPU waits 150-170 ms; the
+  submitting thread stood waiting for the card up to 325 ms).
+- The pool already runs the residency cycle: heaps are created
+  not-resident (`crate::host::not_resident()` in the heap flags) and
+  made-resident on use, waited (25,400 calls, 16.1 s, the longest 40.8 ms
+  in this run). What is missing is a preference: once resident, a heap
+  stays resident, and the system demotes without knowing what the picture
+  needs.
+- The GDKX lever, implemented on the branch xyvi-residency-priority
+  (env-gated, VICTORY_RESIDENCY_PRIORITY=1): at each placed texture's
+  making, `ID3D12Device1::SetResidencyPriority` - HIGH for the tiny
+  (eye-class, <= 64 KiB), LOW for the big (>= 4 MiB), nothing in between.
+  The system's resident-set manager then keeps the eye-class resident and
+  pages the big ones first, which is the distance-like behavior the user
+  asked for. Checked compiling; its gpu test result is the next line.
+- The numbers agree with the user's distance intuition: what the title
+  draws near needs to be resident; what it streams far may page. The next
+  run carries VICTORY_RESIDENCY_PRIORITY=1 on the standard recipe.
