@@ -828,3 +828,39 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   the measured run at the robbery scene follows, against the Addendum
   22 baselines (5.6-7.5 fps, pool 6,564 MB total) and the goal's 15
   average fps.
+
+### Addendum 26 (2026-11-30, the GDKX reference survey - residency and memory management)
+- The three Desktop GDKX references surveyed (read-only):
+  `C:\Users\Admin\Desktop\Microsoft GDK` (261000 GXDK headers), and
+  `2026.10-GDKX-MarkdownDocsOnly` (gc/reference/graphics/d3d12 - the
+  console's mirrored PC D3D12 surface), `2026.10-GDKX-SamplesOnly`.
+- Findings against our remaining wall (the pool at 6.5 GB against the
+  5,226 MB card):
+  - `d3d12_residency_priority_public.md`: the console mirrors the PC's
+    D3D12_RESIDENCY_PRIORITY buckets (MINIMUM/LOW/NORMAL/HIGH/MAXIMUM,
+    arbitrary values allowed) - the lever our at-creation
+    SetResidencyPriority crashed with (device 0x887A0001 at frame 4) is
+    a real console-side mechanism; the retry stays behind the
+    diagnostics build (upstream #3804's version is the port target:
+    RTs first on 8 GB cards).
+  - `id3d12device3_enqueuemakeresident_public.md` +
+    `d3d12_residency_flags_public.md`: EnqueueMakeResident with
+    D3D12_RESIDENCY_FLAGS chooses how residency proceeds when the
+    budget is exceeded - the async alternative to our synchronous
+    MakeResident, which "waits for the system to evict first... over a
+    second near the card's budget" (pool.rs's own comment; the timed
+    calls are in host.rs resident(), counted in RESIDENT and logged as
+    "new memory waited for"). Our indirect.rs already uses the
+    EnqueueMakeResident pattern (line ~1926, MakeResident fallback).
+    QUEUED adaptation: host.rs resident() submits the pageable with
+    EnqueueMakeResident and waits on its fence (a WAIT outside any
+    lock, and DENY_OVERBUDGET an opt-in) instead of blocking the
+    calling thread inside MakeResident - after the measured run, so
+    its attribution stays clean.
+  - `d3d12_heap_serialization_tier_public.md` and the heap-tier enums:
+    our placed-resource model already matches the console's Tier-2
+    (aliasing via XMemMapPhysicalPages is emulated in alias_rt).
+- The preload is still writing its last book items (the victory process
+  is the preload's, not a game session - the user confirmed); the game
+  phase starts when it exits, for the aim verification; the five-fix
+  build follows when the game closes.
