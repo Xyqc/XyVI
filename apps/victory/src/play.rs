@@ -1201,7 +1201,9 @@ mod tests {
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("16667"));
         // a switch with a value is set, an empty one unset; the menu's own choices are not switches
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_EARLY_DEPTH")), (Some("0.5"), None));
-        assert_eq!(get("VICTORY_BVH_BUILDER"), None);
+        // the -RT gate zeroes the builder even over an empty menu line: on
+        // this profile ray tracing is opt-in only (VICTORY_RT=1)
+        assert_eq!(get("VICTORY_BVH_BUILDER"), Some("0"));
         assert_eq!(get("VICTORY_MENU_FRAMEGEN"), Some("6"));
     }
 
