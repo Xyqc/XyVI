@@ -596,3 +596,25 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   that reclamation, and the list-trim port (Addendum 16), are the next
   engineering steps. The input-defect trace (VICTORY_GAMEPAD_LOG=1) is in
   this log for the aim-hold report.
+
+### Addendum 19 (2026-11-30, upstream PR #3454 ported: the evictor turns on over budget)
+- Upstream review round two (the user asked for the repo's PRs again): the
+  day's open PRs hold two direct hits for this build's walls -
+  #3454 (slot eviction over the driver's budget) and #2038 (idle pool
+  spares dropped over budget), besides #3780 (gray stand-ins for waiting
+  texture slots) and #3779 (write-watch refusals hiding allocations).
+- #3454 PORTED (the PR head a466fcb0 cherry-picked, one hunk resolved):
+  our slot_evict's plan subtracted the placed blocks' free ranges from the
+  card's use unconditionally, so the over-budget branch below it (idle 3 s,
+  cap 768 MiB) was dead code - the evictor said "nothing to let go" while
+  the card sat past the driver's budget, exactly the inert evictor this
+  line measured all day. The port adds slot_plan_used (over budget the
+  free block ranges count as spent), the over_budget binding, and the
+  768 MiB cap floor. Its own test included; the gpu suite 596 green.
+- The watch-test flake class recurred (3rd time today: the same watch
+  tests fail in the full suite under parallel load, pass 4/4 in their
+  module) - environmental, unrelated to the ports, recorded as the known
+  race.
+- #2038 (the pool's idle spares dropped over budget, 649 lines) sits on
+  the new base's SPARES/with_budget machinery this base may not have - its
+  assessment is the next session's first item, after this run's verdict.
