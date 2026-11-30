@@ -1130,3 +1130,25 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
 - NOT the user's saves being unreadable: the reads succeed every run -
   the save system's WRITE side is dormant in the title under this
   emulation. The user's last good checkpoint remains Nov 29 20:33's.
+
+### Addendum 37 (2026-11-30, the load reads verified correct; the writes remain the defect)
+- The load-time reads are CORRECT: the boot read Player's full set
+  (2 blobs, 2,308 bytes), and the LOAD's filtered reads return the
+  296-byte "Save Game Header" blob the title asks for - the manifests
+  are intact (Player v5: "Save Game Data" 2,012 B + "Save Game Header"
+  296 B; SARC0015 v1: "Save Game Data" 249,040 B + the header). The
+  title loaded the last WRITTEN checkpoint - which is Nov 28's - and
+  the cafe/prison cutscene replay is the CORRECT consequence of the
+  write-side dormancy, not a read defect.
+- The instrumentation commits (21:21/22:01 yesterday) are
+  semantically identical (log-only, verified in the diff); the
+  emulation's save code never changed between the working writes
+  (Nov 29 20:33, a mid-session save 73 s into the 20:32 session) and
+  today's dormancy. The break is the title's save trigger under
+  today's emulation, not a save-code regression.
+- The exe has no flat XGameSaveFiles/XGameSave import strings - the
+  save family runs through the runtime object's vtable (ours), and the
+  write slots (0xb8-0xe8) are never entered.
+- The instrumented build is pre-built (the exe 21:26:33); the workspace
+  suite reruns now that the lock is free. The game is NOT launched
+  (the user's instruction) - the launch waits for the go.
