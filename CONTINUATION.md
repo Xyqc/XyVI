@@ -864,3 +864,37 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   is the preload's, not a game session - the user confirmed); the game
   phase starts when it exits, for the aim verification; the five-fix
   build follows when the game closes.
+
+### Addendum 27 (2026-11-30, the five-fix build measured: 12.4 fps, +65-120 %)
+- The measured run (log victory-nvidia-20261130-180231.log, built from
+  3ef26331: the aim fix, the #3809 chain, the lane-mask fix, #166, and
+  #3750; VICTORY_TEXTURE_BLOCK_MB=16 confirmed in the run's switch
+  echo, the #3809 four verified into the environment from play.rs's
+  SETTINGS table):
+  - GAMEPLAY end-state: 12.4 fps, 80.4 ms/frame (50.9 preparing: copies
+    28.0 ms 21.9 MB, textures 3.7 ms 24.1 MB; 21.7 on the GPU), 1,018
+    draws/frame. The trend across the scene: 11.1 -> 11.3 -> 12.0 ->
+    11.9 -> 12.4.
+  - Baselines (Addendum 22): 5.6-7.5 fps, pool 6,250-6,564 MB total,
+    0-42 MB free in texture blocks, copies 30-53 ms. Now: fps +65-120 %,
+    pool 5,278 MB total (5,012 in use; ~1.2 GB lighter), 307 MB FREE in
+    the texture blocks (the 16 MiB blocks keep them draining), the
+    free-piece fill admitting 139,500 textures with piece_gone=0, and
+    the evictor aside carrying 64 looks x 56-58 ms OFF the submitting
+    thread (their previous cost was on it).
+  - The card sits 21-34 ms of the 80-94 busy and is idle behind our
+    submitting thread 33-52 ms - the remaining bottleneck is our
+    CPU-side preparing (the lists' steps' refreshes 19-31 ms + the 22-24
+    waiting for flights), not the card.
+- The white screen (the user's report: stuck white after a cutscene,
+  the letterbox bars shown, fps 13.3): the world kept drawing the whole
+  era (1,018 draws/frame; the gate released everything, 0 held off at
+  the end) - the white is the title's own fade layer over the scene,
+  which advances when its script gets what it waits for. With the
+  robbery scene's prompt being HOLD LT TO AIM, the white screen and the
+  aim defect may be one defect: the script waiting on the aim. The user
+  was asked whether the right mouse button was tried in this run and
+  whether the white lifted.
+- The dropped 88-122 draws without a host pipeline ran in the previous
+  runs too (the 15:18 run: 148) - not the white screen's cause, and a
+  separate item.
