@@ -535,3 +535,22 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   the system's blind demotion - the open lever without the crash: the
   memory-relief chain's remaining three links, or the priority call done
   right under the debug layer.
+
+### Addendum 16 (2026-11-30, the memory-relief chain assessed piece by piece)
+- The remaining three links (c00ff464, 330d1c27, 1b4b6cd4) were re-read as
+  pieces, not as picks. The restore (1b4b6cd4) splits in two:
+  - The LIST-TRIM half is standalone and small on this base: our list.rs
+    already has `stale` and the IDLE machinery, and `trim_idle` (~25 lines:
+    drop stale excess idle lists under pressure, a warm reserve of 16)
+    needs only the sweep hook (`idle_reclaim`, ~10 lines). This is the
+    portable half - the next session starts there.
+  - The SCRATCH-AT-LANDING and FETCH-SHRINK halves depend on the
+    chunk-SPARE pool (`give_chunks`, `SPARE`, `Chunk`,
+    `HostList::release_scratch`) whose presence on this base is unverified;
+    the port assesses that machinery first.
+- The batch-compare feature (c00ff464 + 330d1c27, CardShared +
+  COMPARE_BATCH) stays out of the restore's port: it rewrites
+  make_card_work three generations deep and is a feature of its own.
+- The state that stands for the user: the small-texture admission (the
+  white-eye fix, verified) with the 82% room line - the configuration that
+  measured 9.2-11.7 fps. The clean-build run in flight closes the loop.
