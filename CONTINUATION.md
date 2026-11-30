@@ -433,3 +433,27 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   starts warmer. The full-book preload is a foreground-shell job (~1 h for
   all 88,605; the runtime only ever uses ~3,000) - run it visibly when the
   PC would otherwise idle, so its Esc window exists.
+
+### Addendum 12 (2026-11-30 afternoon, the cutscene texture defects and the memory relief attempt)
+- The user reports: eyes of some cutscene characters white, and cutscene
+  background details not loading in properly. The face-network fix
+  (fxceless 927) is present on this base, so the eyes are not that.
+- The measured mechanism (log 114958): the texture queue runs 1,200-1,800 MB
+  past its own line (in-use 5,486-5,500 of a 5,226 budget; kept+used
+  5,986-6,113 against the line of 4,285), holding back 4,370-12,669 texture
+  uploads per 5-second window, and the slot evictor reports "nothing to let
+  go" (its candidates are all slots shaders pick by index). Held-back
+  updates of existing slots show their stale bytes - the white-eye class.
+- 1b4b6cd4 (idle list trimming, scratch release, fetch-buffer shrinking -
+  the upstream fix for exactly this pressure) was attempted and ABORTED: it
+  is a restore commit - its machinery files (host/lazy.rs, host/gaps.rs)
+  come from older upstream commits that were later reverted, and its host.rs
+  hunk sits on the batch-compare generation (CardShared/batch_pso/jobs this
+  base lacks). Porting it means bringing that chain in order. Deferred with
+  this finding.
+- The A/B for the next run, no code: VICTORY_TEXTURE_ROOM_PERCENT 82 -> 86
+  (the performance preset's measured value) and
+  VICTORY_CARD_ROOM_FOR_TARGETS_MB=512 (the reserve was ~698; RT is off, the
+  swap chain and depth twins fit easily) - together ~390 MB more texture
+  room before the queue holds back, so cutscene details and updates arrive
+  sooner. The next cutscene run judges the eyes and the background details.
