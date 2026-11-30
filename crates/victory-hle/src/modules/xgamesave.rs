@@ -26,9 +26,9 @@ use std::sync::Mutex;
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, text,
+    Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, text, with_spare,
 };
-use super::{storage, xuser};
+use super::{files, storage, xuser};
 use crate::runtime;
 
 pub const PROVIDER: Guid = Guid::new(
@@ -1051,7 +1051,86 @@ extern "system" fn submit(_: This, update: *const Update) -> HRESULT {
     get(update).map_or(E_INVALIDARG, Update::submit)
 }
 
-static VTABLE: Methods<30> = Methods([
+/// The folder `XGameSaveFiles` keeps the only user's files of a
+/// configuration in (none: "default"), apart from the container saves.
+fn files_folder(config: Option<&str>) -> Option<PathBuf> {
+    let saves = runtime::title().saves();
+    if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+        return None;
+    }
+    Some(files_folder_in(&saves, config))
+}
+
+fn files_folder_in(saves: &Path, config: Option<&str>) -> PathBuf {
+    let config = config.filter(|c| !c.is_empty()).unwrap_or("default");
+    saves
+        .join("files")
+        .join(format!("{:016X}", xuser::XUID))
+        .join(file_name(config))
+}
+
+static FILES_FOLDER: u8 = 0;
+
+/// `XGameSaveFilesGetFolderWithUiAsync`: the folder the title's Win32
+/// FileIO writes its saves in, mounted as a drive. The files persist as
+/// the host's own - the save path the GDK directs titles to, which this
+/// one (2026) saves through (the container writes never fired; the save
+/// rollback of 2026-11-30).
+extern "system" fn files_folder_async(
+    _: This,
+    _user: *const c_void,
+    config: *const c_char,
+    block: *mut AsyncBlock,
+) -> HRESULT {
+    let folder = files_folder(text(config).as_deref()).ok_or(NO_ACCESS);
+    let result = folder.and_then(|dir| {
+        std::fs::create_dir_all(&dir).map_err(|_| NO_ACCESS)?;
+        #[cfg(windows)]
+        let path = files::mount(&dir).map(|letter| format!("{letter}:\\"));
+        #[cfg(not(windows))]
+        let path = Some(dir.display().to_string());
+        let mut bytes = path.ok_or(NO_ACCESS)?.into_bytes();
+        bytes.push(0);
+        Ok(bytes)
+    });
+    tracing::info!(
+        result = match &result {
+            Ok(bytes) => format!("folder {} bytes", bytes.len()),
+            Err(hr) => format!("refused {hr:#010x}"),
+        },
+        "game save: XGameSaveFiles folder asked"
+    );
+    xasync::finished_with(block, (&raw const FILES_FOLDER).cast(), result)
+}
+
+/// The folder's path, NUL included, into the title's `size` bytes.
+extern "system" fn files_folder_result(
+    _: This,
+    block: *mut AsyncBlock,
+    size: usize,
+    out: *mut c_char,
+) -> HRESULT {
+    let none = std::ptr::null_mut();
+    xasync::XAsyncGetResult(block, (&raw const FILES_FOLDER).cast(), size, out.cast(), none)
+}
+
+/// The quota left to a configuration's files: [`QUOTA`] less what its
+/// folder holds, or less if the host disk is fuller.
+extern "system" fn files_quota(
+    _: This,
+    _user: *const c_void,
+    config: *const c_char,
+    out: *mut i64,
+) -> HRESULT {
+    let Some(dir) = files_folder(text(config).as_deref()) else {
+        return NO_ACCESS;
+    };
+    let used = storage::used_bytes(&dir);
+    let left = QUOTA.saturating_sub(used).min(storage::disk_free(&dir));
+    put(out, left as i64)
+}
+
+static VTABLE: Methods<41> = with_spare([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -1082,6 +1161,9 @@ static VTABLE: Methods<30> = Methods([
     submit as *const (),               // 0xd8
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
+    files_folder_async as *const (),   // 0xf0 XGameSaveFilesGetFolderWithUiAsync
+    files_folder_result as *const (),  // 0xf8 XGameSaveFilesGetFolderWithUiResult
+    files_quota as *const (),          // 0x100 XGameSaveFilesGetRemainingQuota
 ]);
 
 #[cfg(test)]
