@@ -1014,3 +1014,28 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
 - The preload's shader-cache phase runs ~2,000/min (4,000 at 124 s) -
   much faster than the pipeline phase; the ETA holds (~2.5-3 h from
   19:28).
+
+### Addendum 32 (2026-11-30, the preload's 208 refusals read: 10 real gaps)
+- The second preload's translation report: 25,777 shaders in the cache,
+  208 do not translate. Of those, 198 are "a container without a
+  vertex, pixel, compute or mesh program" - not programs at all
+  (partial containers), skipped by design. The REAL gaps: 3 x "a lane
+  mask exchanged where not every lane runs", 2 x "no wave32 lowering
+  for this wave64 program", 5 x "a descriptor read only as data" -
+  10 programs (0.04 %) whose pipelines never exist and whose draws and
+  indirect executions drop every frame - the true source of the
+  persistent "dropped N without a host pipeline" (the rest of that
+  counter is the RT-off structure-builder stages, left out on purpose).
+- VIctory-macOS's PR #871 (the first-lane wave64 refusals translated
+  again with the halves meeting) assessed: NOT portable as-is - its
+  retry matches ITS refusal reasons ("a first-lane read of a value that
+  may differ between 32-lane halves", "literal wave64 halves"), not
+  ours ("no wave32 lowering", "a lane mask exchanged"); and its deeper
+  trick (translating at the console's wave size where halving fails) is
+  a feature the NVIDIA/DXIL line lacks. Queued as a shader-crate item:
+  the wave64 lowering's gaps (the 2+3 programs) are in our reach (the
+  wave64 machinery is ported); the descriptor-as-data 5 are
+  architectural.
+- The book's true size: 88,610 pipelines known, 0 made before by a
+  preload, 88,610 to make with 13 processes - the preload's pipeline
+  phase is the session's long item (hours).
