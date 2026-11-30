@@ -965,3 +965,27 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   pass compiles the rest over the whole book (the last pass needed
   ~2 h; the runs keep making 1,600+ new pipelines each, which the
   library then banks).
+
+### Addendum 30 (2026-11-30, the spikes root-caused: pipeline first binds)
+- The spike analysis over the third run's log: 774 of 1,775 frame-time
+  windows (44 %) have p99 over 200 ms - the spikes are the norm, the
+  felt 4-5 fps. Their face: PIPELINE FIRST BINDS - the run's windows
+  pair "preparing per frame, the submitting thread: 308.9 ms" with
+  "first bind pipeline=... stage=mesh size=18460" (a large pipeline
+  compiled at the bind), and one window's p99 read 3,738 ms (a
+  3.7-second frame) beside the pass's 712 ms burst.
+- Why the library misses: it held ~2,947 pipelines (517 MB saved;
+  1,320 loaded warm, 1,627 made) against the book's 54,026 records -
+  the preload's second pass was stopped ~2 h in. Each first bind of a
+  pipeline the library lacks compiles it live and the title's thread
+  stalls - the 4-5 fps during scenes.
+- The medicine is in flight: the preload relaunched at 19:28 (the
+  user's ask) - this pass covers the book's remainder (~2.5-3 h at the
+  measured 334 shaders/min). Once the library covers the book, the
+  first binds find warm pipelines and the spikes collapse to the
+  streaming bursts (second order).
+- The knob for the squares (the particle atlas waiting) went into the
+  launcher: VICTORY_SMALL_TEXTURE_KB=1024 (was 64), the 256 MB
+  small-texture cap bounding it (67c6dbb6).
+- The residency make queued through the device's queue (EnqueueMakeResident;
+  7db51885). The aim and white-screen verdicts still owed by the user.
