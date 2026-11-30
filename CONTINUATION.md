@@ -989,3 +989,28 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   small-texture cap bounding it (67c6dbb6).
 - The residency make queued through the device's queue (EnqueueMakeResident;
   7db51885). The aim and white-screen verdicts still owed by the user.
+
+### Addendum 31 (2026-11-30, the spike analysis refined: the binds are 20 %, the rest is residency thrash)
+- Correction to Addendum 30: only 151 of the 774 spike windows (20 %)
+  pair with a first bind the same second - the first binds are a
+  MINORITY of the spikes (still real: the 308.9 ms preparing and the
+  3.7 s frame did pair with them). The preload's completion fixes that
+  20 %.
+- The other 80 %: the submitting thread's "waiting for flights" - the
+  worst spike window read preparing 230.7 ms of which 143.6 ms waiting
+  for flights, the lists' steps 57.5 (the refreshes 42.0 in 39 flushes
+  of 6,201), copies 11.9. The flights stall because the card's work
+  stalls on RESIDENCY under the budget: the MakeResident waits (58,200
+  calls, 34,853 ms, the longest 48.9 ms) are the system evicting first
+  - the structural wall (the scene's 9.5 GB streamed working set vs
+  the 5,226 card).
+- The levers for the 80 %, in order of honesty: (1) the preload's
+  completion removes the compile component and the runs' library warms
+  the rest; (2) the room LINE (82 %): cool_fox #179's 55 % for small
+  cards would halve the working set on the card at the cost of more
+  stand-ins - an A/B behind a switch, not a default (the 86 % line's
+  thrash history); (3) the residency-priority lever (#3804) behind the
+  diagnostics build.
+- The preload's shader-cache phase runs ~2,000/min (4,000 at 124 s) -
+  much faster than the pipeline phase; the ETA holds (~2.5-3 h from
+  19:28).
