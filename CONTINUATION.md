@@ -574,3 +574,25 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   many times over; the mid-game flood of tiny uploads is not, so the pool
   keeps the integrated run's depth while the white-eye class stays fixed.
   gpu tests 595 green; the exe rebuilt.
+
+### Addendum 18 (2026-11-30 mid-afternoon, the capped run's verdict)
+- The capped run (log ~1454): the cap worked as designed - the tiny
+  flood is gone (no small-path admissions in the tail; the first-upload
+  allowance carried the smalls it always did), held-back rose to 6,663 a
+  window (the cap redirects them), and the eyes held per the design. The
+  fps: 6.0 at 858 draws a frame - a lighter scene than the previous run's
+  3,343, so not directly comparable to its 6.0.
+- The pool kept growing anyway: the card's own use reached 7,337 MB
+  (weighed 8,013 against the 4,285 line) - the deepest yet. The uploads
+  this run: 149,981 textures, 6,004 MB. The driver's demotion pressure is
+  the standing wall, and neither the cap nor the sweep stops the growth:
+  the pool holds what the title's slots show, and the title's working set
+  exceeds the card.
+- The accounting for the next session: the process's card use (7,337)
+  breaks into the pool's live viewed-level copies (~4.8 GB - the
+  viewed-levels compression already active), the host copies of title
+  buffers (~0.9 GB), depth twins, lists and staging. The gap between the
+  live copies and the total is the churn the sweeps reclaim - the rate of
+  that reclamation, and the list-trim port (Addendum 16), are the next
+  engineering steps. The input-defect trace (VICTORY_GAMEPAD_LOG=1) is in
+  this log for the aim-hold report.
