@@ -1039,3 +1039,19 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
 - The book's true size: 88,610 pipelines known, 0 made before by a
   preload, 88,610 to make with 13 processes - the preload's pipeline
   phase is the session's long item (hours).
+
+### Addendum 33 (2026-11-30, the lane-mask-exchange gap bounded; the workspace suite waits for the preload)
+- The 3 "a lane mask exchanged" programs: the retry for their refusal
+  ALREADY EXISTS (emit/mod.rs `driver_loop`: the original error being
+  DIVERGENT_MASK_EXCHANGE runs the widen form - the per-lane branches
+  taken as the whole wave, two group barriers each). The preload's 3
+  are programs that refused AFTER that retry - a deeper gap in the
+  widen/meet machinery. At 3 of 88,610 pipelines (0.003 %), queued low;
+  the dropped-draws bulk stays the RT-off builder stages (on purpose).
+- The workspace suite could not run while the preload holds
+  victory.exe (cargo cannot replace the locked file) - rerun after the
+  preload exits; the crate suites (gpu 599, shader 395, hle, mnk) stand
+  as the tree's evidence.
+- The room-line A/B needs no code: VICTORY_TEXTURE_ROOM_PERCENT is
+  read by resource.rs room_line (82 in the launcher; the A/B runs at
+  60 then 45-55 as separate measured runs if the lows stay under 15).
