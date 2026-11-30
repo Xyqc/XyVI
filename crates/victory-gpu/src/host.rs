@@ -5603,13 +5603,13 @@ impl Host {
         }
         for (shadow, from, len) in looked {
             let twin = shadow.card_has_before();
-            if let Some(span) = shadow.card_span(*from, from + len)
+            if let Some(span) = shadow.card_span(from, from + len)
                 && twin
                 && u64::from(at + span.pieces) * 4 <= work.differs.2
             {
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
-                    declared: (*from, from + len),
+                    declared: (from, from + len),
                     span,
                     at,
                     compared: true,
