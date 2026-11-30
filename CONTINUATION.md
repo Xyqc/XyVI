@@ -898,3 +898,37 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
 - The dropped 88-122 draws without a host pipeline ran in the previous
   runs too (the 15:18 run: 148) - not the white screen's cause, and a
   separate item.
+
+### Addendum 28 (2026-11-30, the second measured run: 22.2 fps in play; the X-key fix)
+- The second run on the five-fix build went far deeper into the save's
+  world (the user played ~17 min, 18:26-18:43): the streaming reached
+  9,549 MB uploaded (152,927 textures) - the title's full working set
+  for the scene; the free-piece fill carried 502,000 textures with
+  piece_gone=0 the whole way; the pool at its deepest 8,095 MB total
+  (7,423 in use, 4,467 MB in texture copies) against the 5,226 card -
+  the 1464-refusals-a-5s ceiling state; and in play the fps line read
+  22.2 fps (45.0 ms/frame, 290 draws) with the heavy moments 45-145 ms.
+  The average over a session is scene-dependent: 12.4 at the heavy
+  era's end-state (Addendum 27), 22.2 in the lighter play after.
+- The user's report: "the X button doesn't work after holding the
+  mouse button" - root-caused as MY regression, not a state bug: the
+  shipped bindings profile took over from the crude fallback and lost
+  the X KEY (the fallback's (b'X', X), and E -> right shoulder). Fixed:
+  the shipped profile is now the superset - X = Space, X, E and
+  Y = F, Y (d8763cd7; the mnk test locks the three). The F1 menu's
+  KEY BINDINGS saves the user's own beside the settings file.
+- PR #3818 (the range memo) is ported, adapted to this base's Mutex
+  Copied (upstream's lock-free SeqLock machinery is not on this base;
+  the saving - ranges asked for again not read, compared and copied
+  again, the same bytes up to 19 times a frame in upstream's drive -
+  carries): Copied grows a 64-slot hash-keyed memo written in the
+  take-whole path and consulted in ranged(); VICTORY_RANGE_MEMO=0
+  reverts. gpu 599 green (d8763cd7).
+- The world's streaming reached 9,549 MB - the scene's working set
+  against a 5,226 MB card: the over-budget state is structural for THIS
+  scene; the free-piece admission is what keeps it playable at all.
+- Queued: the EnqueueMakeResident adaptation (Addendum 26); the
+  remaining dropped-draws class (88-148 a frame without a host
+  pipeline, present before the preload); the aim verdict at the robbery
+  scene (the user was not there yet - the white screen was the load
+  still streaming, lifting after ~8-10 min at these fps).
