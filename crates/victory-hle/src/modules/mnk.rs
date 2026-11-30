@@ -109,8 +109,37 @@ fn parse(file: &str) -> Result<Bindings, String> {
     Ok(b)
 }
 
+/// The bindings shipped with the build (the F1 menu's start; the default).
+fn shipped() -> &'static str {
+    include_str!("../../../../bindings.ini")
+}
+
+/// The file the F1 menu saves when the launch named none: beside
+/// `victory-settings.txt` (`VICTORY_HOME` or `%LOCALAPPDATA%\victory`).
+fn default_file() -> Option<std::path::PathBuf> {
+    let set = |name: &str| std::env::var_os(name);
+    set("VICTORY_HOME")
+        .map(|home| std::path::PathBuf::from(home).join("bindings.ini"))
+        .or_else(|| {
+            set("LOCALAPPDATA").map(|base| {
+                std::path::PathBuf::from(base).join("victory").join("bindings.ini")
+            })
+        })
+}
+
 fn load() -> Option<Bindings> {
-    let file = std::env::var_os("VICTORY_MNK_BINDINGS")?;
+    let file = match std::env::var_os("VICTORY_MNK_BINDINGS") {
+        Some(file) => file,
+        // Nothing named at the launch: the F1 menu's save file
+        // (`bindings.ini` beside `victory-settings.txt`) if it is there,
+        // else the shipped profile, compiled in - mouse look with the
+        // right button aiming (`VICTORY_MNK_BINDINGS=` set but empty: the
+        // stand-in pad of gameinput.rs's fallback, keys only).
+        None => match default_file() {
+            Some(file) if std::fs::exists(&file).unwrap_or(false) => file.into(),
+            _ => return parse(shipped()).ok(),
+        },
+    };
     match std::fs::read_to_string(file)
         .map_err(|e| e.to_string())
         .and_then(|s| parse(&s))

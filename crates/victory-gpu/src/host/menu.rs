@@ -1182,10 +1182,24 @@ mod binds {
     }
 
     impl Binds {
-        /// The file the game was started with (VICTORY_MNK_BINDINGS), if any.
+        /// The file the game was started with (VICTORY_MNK_BINDINGS), if
+        /// any; else the save file of the default bindings, started from
+        /// the shipped text so the first save writes the file.
         pub(super) fn open() -> Option<Binds> {
-            let file = PathBuf::from(std::env::var_os("VICTORY_MNK_BINDINGS")?);
-            let text = std::fs::read_to_string(&file).ok()?;
+            let file = match std::env::var_os("VICTORY_MNK_BINDINGS") {
+                Some(file) => PathBuf::from(file),
+                None => PathBuf::from(
+                    std::env::var_os("VICTORY_HOME")
+                        .map(|home| std::path::PathBuf::from(home).join("bindings.ini"))
+                        .or_else(|| {
+                            std::env::var_os("LOCALAPPDATA")
+                                .map(|base| std::path::PathBuf::from(base).join("victory").join("bindings.ini"))
+                        })?,
+                ),
+            };
+            let text = std::fs::read_to_string(&file)
+                .ok()
+                .unwrap_or_else(|| include_str!("../../../../bindings.ini").to_string());
             Some(Binds { file, text, at: 0, waiting: None })
         }
 
