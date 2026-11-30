@@ -1070,3 +1070,20 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   class may need the VICTORY_TEXTURE_ROOM_PERCENT A/B at 60 then 45-55),
   the copies line (the memo measured 6.5 ms), the pool depth, and the
   particle squares (SMALL_TEXTURE_KB=1024).
+
+### Addendum 35 (2026-11-30, the two refused compute programs extracted for the wave64 work)
+- The refused programs' containers are extractable from the library
+  folder (cache/pipelines/known-shaders.bin: records of stage(1),
+  hash(32), size(4 LE), container) - done for the two wave64 gaps:
+  17af85f170e66f30 (27,320 bytes) and 6832a9da15c2e584 (6,916 bytes),
+  BOTH compute (stage 5) - the "scene-once" compute class (the
+  make.rs run-195 note: their drops leave wrong blends for minutes).
+  The dumps wait in %TEMP% (shader-<hash>.bin); the title's code stays
+  out of the repo (known.rs's own rule) - the next session's wave64
+  work feeds them through the translator's refusal path and the GFX10
+  at 0x1d70/0x218 offsets named in the preload's report to the
+  refusing pattern.
+- The lane-mask-exchange trio's retry (the widen form) already runs and
+  refuses them after - the gap is inside widen/meet (Addendum 33).
+- The preload continues (1,000 of 88,610 at the last read; 4.5-9 h);
+  the check-backs at 22:14 and 00:27.
