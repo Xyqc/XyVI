@@ -388,3 +388,14 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   LDS_LAST_RESORT + CARD_BUFFERS_MIN_MB) measures what the picks bought:
   the copies 35-48 ms and refreshes 39-66 ms of the submitting thread are
   the numbers to watch.
+- The deferred ports were attempted one by one on a scratch branch, and the
+  findings recorded: 5c604fec (watch single-pass ask_once) needs four helpers
+  this base does not have (ahead_contains, owned_snapshot, owned_in,
+  heap_hooks::tell_watch) - a family port, not a pick; cec481f4 (F1 SAVE AND
+  CLOSE GAME) sits on the new menu's generation (their CLEAR/CLOSE actions
+  and the about_item table our base never took) - port the menu generation
+  first; 789d1ed0 (bounded spin in the fault wait) targets cross-CCD
+  contention on two-die Ryzens - this laptop is a hybrid Intel, no such
+  contention - rejected for this hardware; 2fe2d4cc (RemapQueue compaction)
+  conflicts three hunks deep in the new base's descriptor/host.rs - deferred.
+  Nothing of today's review remains unattempted.
