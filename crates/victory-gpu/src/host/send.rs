@@ -215,6 +215,13 @@ const PARALLEL_COPY_MIN_RUNS: usize = 64;
 /// Minimum bytes for the many-small-runs path to create at least two tasks.
 const PARALLEL_COPY_SMALL_BYTES: u64 = COPY_TASK_BYTES as u64 + 1;
 
+/// Whether this send runs beside other work on the same thread pool
+/// (VICTORY_SEND_BESIDE); the parallel copy gate takes it into account.
+fn beside() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SEND_BESIDE"))
+}
+
 fn parallel_copy_work(beside: bool, moves: usize, total_run_bytes: u64, scatter: bool) -> bool {
     !beside
         && moves > 0
@@ -325,7 +332,6 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     let beside = beside();
     let parallelize_copies = parallel_copy_work(beside, moves.len(), total_run_bytes, !work.is_empty());
-    let mut copying = None;
     if parallelize_copies {
         let (copy_pieces, copy_tasks) = pack_copy_tasks(&moves);
         let n_scatter = work.len();

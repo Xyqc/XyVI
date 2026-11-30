@@ -2754,6 +2754,15 @@ fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize,
 
 /// [`dword_runs`] with no gap, the fast way where it can be: a frame compares
 /// 12 MB this way and finds 80,000 runs.
+/// The runs of words where `title` differs from `held`, put into `held`.
+fn word_runs_and_update(at: usize, title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+    let runs = word_runs(at, title, held);
+    for &(a, len) in &runs {
+        held[a..a + len].copy_from_slice(&title[a..a + len]);
+    }
+    runs
+}
+
 fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     #[cfg(target_arch = "x86_64")]
     if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
@@ -4728,9 +4737,6 @@ impl Shadow {
             };
             self.take_all(runs)
         };
-        for i in stamp {
-            self.copied[i].store(now, Ordering::Release);
-        }
 
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
@@ -4766,10 +4772,13 @@ impl Shadow {
                 at = next;
             }
         }
-        wide_each_scoped(parts.len(), 1, &|lo, hi| {
-            for &(from, to, known) in &parts[lo..hi] {
-                self.take(from, to, known);
-            }
+        let this = std::ptr::from_ref(self) as usize;
+        wide_each(parts.len(), move |i| {
+            // SAFETY: `wide_each` returns when every part is done, before
+            // the borrow of `self` ends. The parts lie apart.
+            let this = unsafe { &*(this as *const Shadow) };
+            let (from, to, known) = parts[i];
+            this.take(from, to, known);
         });
         bytes
     }
