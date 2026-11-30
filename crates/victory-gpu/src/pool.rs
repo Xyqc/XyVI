@@ -1037,6 +1037,7 @@ pub(crate) unsafe fn texture(
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
             counted(piece, small, true);
+            crate::host::texture_residency(device, &made, piece.len);
             give_back_with(&made, piece, small);
             made_now(&made);
             #[cfg(feature = "diagnostics")]

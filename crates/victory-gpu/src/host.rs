@@ -424,6 +424,36 @@ pub(crate) fn with_copy_queue_sync(
 }
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
+/// The system's own distance-like eviction preference: tiny textures (eyes,
+/// small details) are asked to stay resident while the driver pages the big
+/// ones out first (`VICTORY_RESIDENCY_PRIORITY=1`; off by default). `bytes`
+/// is the texture's size, `resource` the placed texture. A hint only: the
+/// driver may weight it as it likes.
+pub(crate) fn texture_residency(device: &ID3D12Device, resource: &ID3D12Resource, bytes: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static DEVICE1: std::sync::OnceLock<Option<ID3D12Device1>> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_RESIDENCY_PRIORITY").is_ok_and(|v| v == "1")) {
+        return;
+    }
+    let Some(device1) = DEVICE1.get_or_init(|| device.cast::<ID3D12Device1>().ok()) else {
+        return;
+    };
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESIDENCY_PRIORITY, ID3D12Pageable};
+    let priority = if bytes <= 64 << 10 {
+        D3D12_RESIDENCY_PRIORITY_HIGH
+    } else if bytes >= 4 << 20 {
+        D3D12_RESIDENCY_PRIORITY_LOW
+    } else {
+        return;
+    };
+    if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
+        let pageable: Option<ID3D12Pageable> = Some(pageable);
+        // SAFETY: the resource is ours and alive; the call is a plain hint.
+        unsafe {
+            let _ = device1.SetResidencyPriority(1, &pageable, &priority as *const D3D12_RESIDENCY_PRIORITY);
+        }
+    }
+}
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
