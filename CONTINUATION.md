@@ -932,3 +932,36 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   pipeline, present before the preload); the aim verdict at the robbery
   scene (the user was not there yet - the white screen was the load
   still streaming, lifting after ~8-10 min at these fps).
+
+### Addendum 29 (2026-11-30, the third run's verdict, the lows, the squares, the preload again)
+- THE LOWS ARE THE TRUTH (the user: "it was 4-5 fps during scenes and
+  gameplay, not 38 fps"): the frame-time DISTRIBUTION is bimodal - the
+  medians 37-45 ms (the log's 22-38 fps lines) with p95/p99 at 228-250
+  ms = the user's 4-5 fps. The honest session average sits ~10-15 with
+  the 1% lows at 4. The goal's 15 AVERAGE needs the lows: the spikes
+  are the heavy streaming eras (the room line refusing, the pass's
+  5,400-refresh flushes, the pipeline first-binds, the residency waits'
+  48.9 ms longest).
+- The range memo's effect is measured: the copies line 6.5 ms 5.5 MB
+  (was 24-28 ms 21-29 MB) - the re-read class is gone (#3818).
+- The run reached the deepest yet: 17,765 MB streamed (284,016
+  textures), the pool 9,580 MB total at the deepest, 306 MB free in the
+  texture blocks, the free-piece fill 502,000/0 misses, the pipeline
+  library saved 517,840,400 bytes (1,320 loaded warm, 1,627 made).
+- The white squares in the car cutscene (the user's screenshot):
+  the PARTICLE ATLAS waits under the room line, and the gray stand-in's
+  0x80 ALPHA shows through the particles' blend - translucent whitish
+  squares, exactly the screenshot. Upstream's line carries the same
+  tradeoff by design (the gray for waiting slots). The knob turned:
+  VICTORY_SMALL_TEXTURE_KB=1024 (was 64) in the launcher - atlas-class
+  textures admit past the line, the 256 MB small-texture cap bounds the
+  total.
+- The residency make is submitted to the device's queue now
+  (EnqueueMakeResident, the Addendum 26 GDKX finding; 7db51885, gpu 599
+  green) - the driver schedules its evictions, several threads' makes
+  queue behind one fence+event (the Aside's pattern; VICTORY_RESIDENT_ASYNC).
+- The preload is relaunched (the user asked: "need to preload shaders
+  again") - the library had 1,320 warm of the book's pipelines; this
+  pass compiles the rest over the whole book (the last pass needed
+  ~2 h; the runs keep making 1,600+ new pipelines each, which the
+  library then banks).
