@@ -399,3 +399,37 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   contention - rejected for this hardware; 2fe2d4cc (RemapQueue compaction)
   conflicts three hunks deep in the new base's descriptor/host.rs - deferred.
   Nothing of today's review remains unattempted.
+
+### Addendum 11 (2026-11-30 noon, the live measurement on the integrated tree)
+- The run: log victory-nvidia-20261130-114958 - the preload was stopped at
+  33,000 of 88,605 (its progress window never appeared: the launcher runs in
+  a hidden shell, so the Esc/Skip UI has nowhere to live; the preload saves
+  only at completion, so that pass's unbanked work was lost - disclosed).
+  The launcher proceeded to the game; the user played the dorm 12:29-12:43
+  and closed; the suspend finished in time ("title suspended", the 30-second
+  window holding).
+- The integrated tree's heavy-scene windows (the last 14 summary lines),
+  against the 212909/214034 baseline of the same recipe:
+  - refreshes: 39-66 ms in 38-54 flushes -> 19.2-29.0 ms in 38-53 flushes
+    (HALVED; f37bf099's hot path + 06ff01a6's journal skip did it).
+  - copies: 35-48 ms -> 18.4-33.9 ms, most 23-30 (abf4fe07's parallel small
+    copies + 36c23d49's SSE2 safe copy + 9780f5c4's coalescing).
+  - preparing, the submitting thread: 89-376 ms -> 37-61 ms, most 44-55.
+  - frame times: median 84-96 ms, most windows ~87-90; fps 9.2-11.7 in these
+    windows against the baseline's 2.7-9.2.
+- The honest caveat: the scene states differ between runs (1,988 draws a
+  frame in these windows against the baseline's 3,122-7,721), so the fps
+  comparison is indicative; the component metrics (copies, refreshes,
+  preparing) are the apples-to-apples proof that the two integrated commits
+  hit their measured targets.
+- The remaining walls, unchanged in kind: the submitting thread waits for
+  the card 33-38 ms a frame (the card 43-46% busy by its own count), and
+  VRAM is past the line again (5,496 MB of a 5,226 budget; the texture
+  queue holding, the first-upload allowance carrying it). The next lever
+  there is the 8 GB-card target-reserve idea of PR #730's resource.rs half,
+  which our first-upload allowance (a38716d) already covers in a different
+  form.
+- The library: this run's made pipelines banked at exit, so the next load
+  starts warmer. The full-book preload is a foreground-shell job (~1 h for
+  all 88,605; the runtime only ever uses ~3,000) - run it visibly when the
+  PC would otherwise idle, so its Esc window exists.
