@@ -639,3 +639,21 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   audio-sync work (the audio tracks the game's clock, not the frame
   rate - the user's ask), and the loading-time work (the pipeline
   library's preload, one-time per build).
+
+### Addendum 21 (2026-11-30, PR #3780 ported: the waiting-slot stand-ins)
+- PR #3780 (the user's white-window class: a slot waiting for its texture
+  showed a null view - black or stale) is ported: the neutral stand-in
+  system now makes a gray stand-in of each texture's kind (2D, 1D, 3D,
+  cube) instead of a null view for the waiting slots
+  (VICTORY_NEUTRAL_ALL_KINDS, on by default in the PR). The port needed
+  this base's before_send: the new base's private-queue sync written as a
+  wait for the host's in-flight submissions (submissions(), the relay's
+  STARTED/FINISHED). gpu suite 596 green; pushed fcf586fe.
+- The prison cell's white picture-frame window and the dithered foliage
+  are this class: a slot whose texture had not arrived showed the old
+  stand-in's absence. The next run carries the fix by default.
+- The queued work after this run's verdict: the list-trim port (~35
+  standalone lines), #2038's pool-spare assessment, the audio-sync work
+  (the audio tracks the game's clock), and the input trace (the
+  gameinput log showed device-level lines only; the per-reading logging
+  needs adding to gameinput.rs for the aim-hold report).
