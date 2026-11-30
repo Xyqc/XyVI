@@ -691,3 +691,80 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   bounded). Next run carries it.
 - Queued next: the audio-sync work (apu.rs/xaudio2.rs), then the
   aim-hold diagnosis from the next run's per-reading trace.
+
+### Addendum 23 (2026-11-30, the broad port-repo sweep and its verdicts)
+- Swept beyond our upstream: GitHub search for GTA VI port repos. Real
+  code-bearing projects: trustno1-coder/VIctory-NVIDIA (our base),
+  pragyaangaur/VIctory-macOS (the same-family macOS port, 399 stars,
+  very active), DoubleGhosty/cool_fox (a VIctory-family continuation,
+  1,206 stars: "Play-VIctory-16GB.cmd", Wine/Proton line). The rest are
+  trackers, launchers and news bots (portwatch-vi, i95-GTA6-PC-Launcher,
+  five-star-recomp's pre-work, mandy) - surveyed, nothing portable.
+- Our upstream, no new commits since the morning fetch; PRs of the day:
+  - #3809 (+35): the play defaults - VICTORY_SUBMIT_SPLIT,
+    VICTORY_LAZY_COMPARE_MB=64, VICTORY_LAZY_NARROW, VICTORY_TABLE_SAME.
+    PORTED as 5ac3ac1a: the three mechanism commits first (ebcb7ce6
+    prepare-a-submission-while-one-is-sent, one conflict hunk resolved
+    keeping our lazy sweep; b3b35639 the sender's parts; 426f5764
+    table-same), then the defaults in apps/victory/src/play.rs. gpu 596
+    green. Measured upstream on an RTX 5080 native 1440p: +4-5 fps,
+    frames over 50 ms 29-44 -> 2-25 per 1,000. Our measurement: the next
+    run.
+  - #3750 (472 lines, VICTORY_SLOT_EVICT_ASIDE): the evictor looks for
+    victims off the submitting thread - the wall's fix direction (our
+    evictor finds nothing during active play). DEFERRED, next in line:
+    needs the slots_still_evictable machinery assessed on our base.
+  - #3818 (copies remember the ranges they took whole): the frame line's
+    "copies 30-53 ms" class. DEFERRED behind #3750.
+  - #3820 (host::prepbench): preparation bench over synthetic memory
+    with NO title or window - a warm-up tool without the Esc window
+    problem. QUEUED for the loading-time work.
+  - #3804 (VICTORY_RESIDENCY_PRIORITY, RTs first on 8 GB cards): the
+    lever we had to revert (device crash at frame 4) - upstream now
+    carries a version. QUEUED behind the diagnostics build.
+  - Also noted: #3819/#3788 (pipeline waits), #3381 (spare-pool trims,
+    the #2038 family), #3799 (shader cache build fingerprint),
+    #3798 (AVX-512 BCPack - inert on the 13700H, AVX-512 is fused off),
+    #3808 (off/false/no parsing).
+- VIctory-macOS (the same crates; their HostBackend refactor diverged
+  the GPU layer, but victory-shader is shared):
+  - 1f651b89 (lane masks in high operand words): PORTED to our
+    emit/lower.rs reads_mask_as_data - a scalar pair holding a number in
+    its low word and a tracked lane mask in its high word was missed,
+    so a mask was lowered as data. VERIFIED Windows-native: the same
+    pre-fix line exists in our upstream's NVIDIA line, the file is the
+    guest-IR-to-DXIL translator with no platform gates, and the bug is
+    unfixed upstream. Their 115-line test block needs their harness
+    (no halves_tests.rs on our base) - skipped; our shader suite covers
+    the function. Test verdict pending as this was written.
+  - ff7857b6 (VICTORY_EVICT_INDEX, constant-time slot index moves):
+    QUEUED - eviction speed on the wall.
+  - a1273007 (title writes made while live memory is remapped kept on a
+    GPU buffer): QUEUED - the artifact class.
+  - 350335a9 (zlib+BCPack intermediates counted in DirectStorage
+    staging): QUEUED - pool accounting.
+- cool_fox (the Wine/Proton line of the family):
+  - #179 (closed, merged): on NVIDIA cards of 10 GB or less plan with at
+    most 55 % of the card. Their diagnosis IS our wall (the budget at
+    load optimistic -> the texture queue fills the card before the
+    render targets, buffer copies and pipelines arrive -> 260-280 ms
+    frames with 1.3-1.6 GB stranded in the texture blocks; their table:
+    the low planned budget 80-111 ms, the high one 260-280). DEFERRED
+    with reasoning: our 82 % line is the measured-good recipe (the 86 %
+    line thrashed); the 55 % cap halves the line and would hold back
+    far more uploads - to be A/B'd as an opt-in switch, not a default.
+  - #166 (textures picked by index made in free pieces of the blocks;
+    16 MiB blocks on smaller cards) + d488c048 (kept-block counts in
+    bytes): QUEUED - our "0-42 MB free in texture blocks" with a 6.5 GB
+    pool is the stranded-pieces shape.
+- The aim defect ROOT-CAUSED and FIXED (dce5603f): the launcher named no
+  VICTORY_MNK_BINDINGS, no bindings file existed, so the shipped
+  bindings profile never loaded and the crude keys-only fallback
+  answered - whose LT is the Z key and which ignores the mouse entirely.
+  The robbery's HOLD LT TO AIM never saw a trigger. Now the shipped
+  profile (aim = right mouse = left trigger, fire = left mouse = right
+  trigger, WASD + mouse look, F->Y, Esc->Menu) answers by default, and
+  F1's KEY BINDINGS saves beside victory-settings.txt.
+- The preload wrapper scripts/play-preload-3060.ps1 committed: the
+  full-book preload with the measured-good settings in a visible window
+  (the Esc UI needs one); the preload is running as this was written.
