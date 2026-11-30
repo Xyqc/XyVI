@@ -262,7 +262,11 @@ pub(super) fn sample() -> Option<PadState> {
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
     if hwnd.is_null() || pid != std::process::id() {
         *m = Mouse::default();
-        return Some(PadState::default());
+        // The window is not ours (or none): the pad is at rest either way.
+        // The stand-in's own path below answers the same zeros when no key
+        // is pressed, and a test's synthetic keys reach it (the tests drive
+        // a hub whose window is not the foreground one).
+        return None;
     }
     if m.window != hwnd as usize {
         *m = Mouse {

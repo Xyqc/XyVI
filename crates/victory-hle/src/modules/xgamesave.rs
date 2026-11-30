@@ -705,11 +705,14 @@ extern "system" fn initialize_async(
     _sync_on_demand: bool,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    let config_text = text(config);
+    tracing::info!(config = ?config_text, "game save: provider initialize (async) asked");
     let saves = runtime::title().saves();
     let result = if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+        tracing::warn!("game save: provider initialize (async) refused (no saves folder)");
         Err(NO_ACCESS)
     } else {
-        Provider::open(&saves, text(config).as_deref()).map(|p| xasync::bytes(give(p)))
+        Provider::open(&saves, config_text.as_deref()).map(|p| xasync::bytes(give(p)))
     };
     xasync::finished_with(block, (&raw const INIT).cast(), result)
 }
@@ -729,6 +732,7 @@ extern "system" fn quota_async(
     provider: *const Provider,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    tracing::info!("game save: quota asked (async)");
     let result = get(provider)
         .ok_or(E_INVALIDARG)
         .map(|p| xasync::bytes(p.remaining() as i64));
@@ -781,6 +785,7 @@ extern "system" fn enumerate_containers(
     context: *mut c_void,
     callback: Option<ContainerCallback>,
 ) -> HRESULT {
+    tracing::info!("game save: enumerate containers asked");
     let (Some(p), Some(callback)) = (get(provider), callback) else {
         return E_INVALIDARG;
     };
@@ -996,11 +1001,14 @@ extern "system" fn initialize(
     _sync_on_demand: bool,
     out: *mut *mut Provider,
 ) -> HRESULT {
+    let config_text = text(config);
+    tracing::info!(config = ?config_text, "game save: provider initialize asked");
     let saves = runtime::title().saves();
     if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+        tracing::warn!("game save: provider initialize refused (no saves folder)");
         return NO_ACCESS;
     }
-    match Provider::open(&saves, text(config).as_deref()) {
+    match Provider::open(&saves, config_text.as_deref()) {
         Ok(p) => put(out, give(p)),
         Err(hr) => hr,
     }

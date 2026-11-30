@@ -635,9 +635,22 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
 /// routines (quiesced), as the console does when it suspends a title.
 /// Grand Theft Auto VI's suspend routine waits for a state that only its
 /// constrained routine brings about; called alone it never returns.
+/// Each routine's begin and end are logged with the milliseconds it took:
+/// the close-time save lives in them, and the runs that lost it (the save
+/// rollback of 2026-11-30) need to see where the time went.
 fn constrain_then_suspend(constrain: &[Registration], suspend: &[Registration]) {
-    for &(_, routine, context) in constrain.iter().chain(suspend) {
+    for (kind, (id, routine, context)) in
+        constrain.iter().map(|r| ("constrained", *r)).chain(suspend.iter().map(|r| ("suspend", *r)))
+    {
+        let began = std::time::Instant::now();
+        tracing::info!(kind, id, "game save: a suspend routine begins");
         routine(1, context as *mut c_void);
+        tracing::info!(
+            kind,
+            id,
+            ms = began.elapsed().as_millis() as u64,
+            "game save: a suspend routine returned"
+        );
     }
 }
 
