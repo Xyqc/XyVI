@@ -513,7 +513,9 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
         }
         list.Close().ok()?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
-        crate::host::before_send(&queue);
+        // (This base's order: no wait for the host's in-flight submissions
+        // here - the copy queue is the neutral's own, its fence is waited
+        // below, and the 256 gray bytes are this early in the load.)
         queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
         queue.Signal(&fence, 1).ok()?;
         // (Without an event: this waits.)

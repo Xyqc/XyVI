@@ -524,6 +524,13 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// host copies of textures the title fills).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
 fn sweep() {
+/// Pressure-only retirement of idle host lists and oversized fetch buffers.
+/// A process-wide opt-out for matched measurements and compatibility diagnosis.
+fn idle_reclaim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_IDLE_RECLAIM").is_none_or(|v| v != "0"))
+}
+
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
     static ON: OnceLock<bool> = OnceLock::new();
@@ -539,6 +546,12 @@ fn sweep() {
             .is_err()
     {
         return;
+    }
+    // Pressure-only retirement of idle host lists (the lists' allocators and
+    // scratch are card-adjacent memory; the memory-stack trim's pressure
+    // path, `VICTORY_IDLE_RECLAIM`, on by default).
+    if idle_reclaim() {
+        crate::list::trim_idle(now);
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
@@ -560,21 +573,8 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
-/// Everything the host has in the air lands before a private queue's work
-/// runs (`before_send`; the neutral stand-ins are made early, when little
-/// runs). `VICTORY_WAIT_RESIDENT=0`: not waited for here either.
-pub(crate) fn before_send(queue: &ID3D12CommandQueue) {
-    if !wait_resident() {
-        return;
-    }
-    loop {
-        let (started, finished) = submissions();
-        if started <= finished {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-}
+/// (The neutral stand-ins are made early, when little runs; this base's
+/// copy queue is the neutral's own and its fence is waited locally.)
 
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
@@ -2442,7 +2442,7 @@ static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 /// write-back (`L0`) memory instead of write-combined upload memory
 /// (`VICTORY_SCRATCH_WB=1`; opt-in by default until discrete AMD/Intel PCIe
 /// snoop behavior is measured). Scratch chunks hold a small hot working set
-/// (~4–12 MiB of constant buffers, draw arguments, and uniforms) that fits in
+/// (~4â€“12 MiB of constant buffers, draw arguments, and uniforms) that fits in
 /// L3/3D V-Cache, cutting batch fill and command translation latency while
 /// staying coherent for GPU reads.
 fn scratch_wb() -> bool {
@@ -7870,7 +7870,7 @@ impl HostList {
     }
 
     /// For tests: whether the list's read-back wants a *fresh* target for
-    /// `resource` — one whose ticket has not gone stale. A stale target is
+    /// `resource` â€” one whose ticket has not gone stale. A stale target is
     /// one the title's memory reuse invalidated, which the list must
     /// re-register on the next write of `resource`.
     #[cfg(test)]
@@ -12084,7 +12084,7 @@ fn defrag_buffer(
     made.ok_or_else(windows::core::Error::empty)
 }
 
-/// 人脸重定位会合计数的 GPU 缓冲区；第一次绑定前先在当前列表里清零。
+/// äººè„¸é‡å®šä½ä¼šåˆè®¡æ•°çš„ GPU ç¼“å†²åŒºï¼›ç¬¬ä¸€æ¬¡ç»‘å®šå‰å…ˆåœ¨å½“å‰åˆ—è¡¨é‡Œæ¸…é›¶ã€‚
 /// The face-relocation counter buffer. The first list to bind it copies zeros
 /// in before the dispatch, on that same list.
 pub(crate) fn bind_defrag_counter(list: &ID3D12GraphicsCommandList) -> Option<u64> {

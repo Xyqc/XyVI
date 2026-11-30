@@ -353,6 +353,29 @@ fn stale(pushed_at: impl Iterator<Item = u64>, now: u64, max_age: u64) -> usize 
     pushed_at.take_while(|&t| now.saturating_sub(t) > max_age).count()
 }
 
+/// Drop old excess idle lists only under pressure ([`crate::host::sweep`]'s
+/// call, `VICTORY_IDLE_RECLAIM`): recent lists and a small warm reserve stay
+/// reusable; only reset, GPU-complete lists are in [`IDLE`]. The
+/// memory-stack trim by skornuta (skornuta/victory-memory-stack 57fb136,
+/// GPL-3.0), patch 13's pressure path.
+#[cfg(windows)]
+pub(crate) fn trim_idle(now: u64) {
+    const WARM: usize = 16;
+    const REST_MS: u64 = 2_000;
+    let retired = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        // The upstream age calculation; pressure adds a warm reserve.
+        let n = stale(idle.0.iter().map(|entry| entry.2), now, REST_MS)
+            .min(idle.0.len().saturating_sub(WARM));
+        let retired: Vec<Idle> = idle.0.drain(..n).collect();
+        idle.1 -= retired.iter().map(|entry| entry.1).sum::<u64>();
+        retired
+    };
+    TRIMMED_LISTS.fetch_add(retired.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    // Dropping D3D12 objects must not hold the pool lock.
+    drop(retired);
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
