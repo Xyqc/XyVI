@@ -1181,3 +1181,4 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   submit) was never entered because the save went through the FILES
   family whose slots did not exist on our table.
 - The exe rebuilt (22:00:52). The launch waits for the user.
+- cool_fox #186 ported (df2d8006, gpu 599 green at 4 threads): the submit thread's step lists kept in thread-local memory - the allocation churn on the address-space lock is gone. The exe rebuilt 23:11:35 (the save fix + the input fixes + #186). Tomorrow: the launch to verify the save (the XGameSaveFiles folder line), the fps end-state, the squares, the room-line A/B if needed.
