@@ -332,6 +332,12 @@ mod tests {
         assert_eq!(b.axes[1], [1]);
         assert_eq!(b.axes[0], [2]);
         assert!(b.buttons.contains(&(b'F', Y)));
+        // The old stand-in pad's keys keep their buttons: the X key (and E,
+        // the PC's interact) are the X button, and Y is Y - the shipped
+        // profile took over from the fallback and must not lose them.
+        assert!(b.buttons.contains(&(b'X', X)));
+        assert!(b.buttons.contains(&(b'E', X)));
+        assert!(b.buttons.contains(&(b'Y', Y)));
         assert!(parse("RT=NotAKey").is_err());
     }
 }

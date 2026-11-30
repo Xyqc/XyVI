@@ -31,12 +31,53 @@ struct Copied {
     /// The latest and longest ranges taken whole, with their asking
     /// numbers. A partly copied page cannot record that in `pages`.
     ranges: [(usize, usize, u64); 2],
+    /// More ranges taken whole, hash-slotted by their ends
+    /// ([`range_memo`]): a range asked for again in the next submission,
+    /// or the next frame, is known as taken whole although other ranges
+    /// of the copy were taken in between (`VICTORY_RANGE_MEMO=0`: the two
+    /// slots above alone, as before).
+    ///
+    /// Why: with hundreds of ranges of a copy in a submission the two
+    /// slots are taken by others long before the same range is asked for
+    /// again by the next submission (19 a frame in upstream's drive:
+    /// #3818) - each such range was read, compared, and found as it was,
+    /// the same bytes up to 19 times a frame. A note that lives long is
+    /// as good as one that lives short: nothing takes a range's note
+    /// back, and a slot taken by another range only forgets (which
+    /// copies as before). Under this struct's lock.
+    memo: Vec<(usize, usize, u64)>,
+}
+
+/// The size of a copy's memo ([`Copied`]): 64 of 24 bytes, some 7 MB for
+/// the 4,565 host copies of upstream's drive.
+const MEMO_SLOTS: usize = 64;
+
+/// The memo's slot of `[from, to)` among `slots` (a power of two, or 0).
+fn memo_slot(from: usize, to: usize, slots: usize) -> usize {
+    if slots == 0 {
+        return 0;
+    }
+    let h = (from as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (to as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    ((h ^ (h >> 29)) as usize) & (slots - 1)
+}
+
+/// Whether a copy remembers more of the ranges it took whole than the
+/// latest and longest two (`VICTORY_RANGE_MEMO`, on unless 0; #3818).
+fn range_memo() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RANGE_MEMO").is_none_or(|v| v != "0"))
 }
 
 impl Copied {
     /// The latest asking recorded for a range containing `[from, to)`.
     fn ranged(&self, from: usize, to: usize) -> u64 {
-        self.ranges.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+        let slots = self.ranges.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0);
+        let memo = self
+            .memo
+            .get(memo_slot(from, to, self.memo.len()))
+            .and_then(|r| (r.0 <= from && to <= r.1).then_some(r.2))
+            .unwrap_or(0);
+        slots.max(memo)
     }
 }
 
@@ -3679,7 +3720,11 @@ impl Shadow {
             gpu,
             start,
             len,
-            copied: Mutex::new(Copied { pages: vec![0; pages as usize], ranges: Default::default() }),
+            copied: Mutex::new(Copied {
+                pages: vec![0; pages as usize],
+                ranges: Default::default(),
+                memo: if range_memo() && len > 4096 { vec![(0, 0, 0); MEMO_SLOTS] } else { Vec::new() },
+            }),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
@@ -4744,6 +4789,13 @@ impl Shadow {
             ranged[0] = (from, to, now);
             if to - from >= ranged[1].1 - ranged[1].0 {
                 ranged[1] = (from, to, now);
+            }
+            // And in the memo, in the range's own slot: the range the next
+            // submission's draws ask for again is found there whatever
+            // other ranges of the copy were taken since (#3818).
+            if !copied.memo.is_empty() {
+                let slot = memo_slot(from, to, copied.memo.len());
+                copied.memo[slot] = (from, to, now);
             }
         }
         bytes
