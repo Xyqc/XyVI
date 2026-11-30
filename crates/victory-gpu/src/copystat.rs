@@ -834,22 +834,66 @@ fn log_memory() {
         let [on, idle, kept, blocked] =
             crate::resource::SLOT_STATE.each_ref().map(|n| n.load(Relaxed));
         tracing::info!(
-            "slot eviction (VICTORY_SLOT_EVICT): {} copies let go ({:.0} MB) with {} slots put back \
-             to waiting; {} made again since ({} of them back within 2 s, {} tenths of a second \
-             away in all, {} attempts given up, {} textures their slots' picks may not take); \
-             now evicting {}, {} idle-looking ({} kept for their slots' table stamps, {} blocked)",
-            evicted,
-            mb(evicted_bytes),
-            slots_back,
-            remade,
-            remade_fast,
-            away_tenths,
-            gave_up,
-            picks,
-            on,
-            idle,
-            kept,
-            blocked
+
+            "memory of streamed-out textures: host copies of placed textures the title fills whose memory is not mapped \
+             now {:.0} MB, of them {:.0} MB still shown by a slot (estimates from every 16th); since the start the sweep \
+             let go {} such copies first ({:.0} MB; VICTORY_SWEEP_UNMAPPED=0: not); slots given up as streamed out {} \
+             shown the neutral texture, {} of them put first in the queue when their memory came back \
+             (VICTORY_GONE_NEUTRAL=0: null, as before)",
+            mb(census[8]),
+            mb(census[9]),
+            out[0],
+            mb(out[1]),
+            gone[0],
+            gone[1],
+        );
+        let stood = crate::descriptor::host::NEUTRAL_KINDS.each_ref().map(|n| n.load(Relaxed));
+        tracing::info!(
+            "texture slots shown a gray stand-in since the start, by kind: 2D {} 1D {} 3D {} cube {} \
+             (VICTORY_NEUTRAL_ALL_KINDS=0: 1D, 3D and cubes a null view, as before)",
+            stood[0],
+            stood[1],
+            stood[2],
+            stood[3],
+        );
+        tracing::info!(
+            "texture memory kept: soft budget {} (VICTORY_TEXTURE_SOFT_MB), sweeps past it {}; empty texture blocks kept now at most {} (VICTORY_SPARE_BLOCKS)",
+            crate::resource::soft_budget().map_or("off".to_owned(), |b| format!("{} MB", b >> 20)),
+            crate::resource::SOFT_SWEEPS.load(Relaxed),
+            crate::pool::spares_now(),
+        );
+        let h = crate::resource::unmapped_holders();
+        tracing::info!(
+            "what holds host copies of placed textures whose memory is not mapped now (every 4th): all {} {:.0} MB; \
+             a list not reset {} {:.0} MB; another reference (slot, transition, twin) {} {:.0} MB; never asked for {} \
+             {:.0} MB; asked for within 5 s {} {:.0} MB; within 5-30 s {} {:.0} MB; written by the host {} {:.0} MB; \
+             held by nothing, idle 30 s+ {} {:.0} MB",
+            h[0],
+            mb(h[1]),
+            h[2],
+            mb(h[3]),
+            h[4],
+            mb(h[5]),
+            h[6],
+            mb(h[7]),
+            h[8],
+            mb(h[9]),
+            h[10],
+            mb(h[11]),
+            h[12],
+            mb(h[13]),
+            h[14],
+            mb(h[15]),
+        );
+        let s = crate::resource::SWEEP_LIMITED.each_ref().map(|n| n.load(Relaxed));
+        tracing::info!(
+            "sweeps with a limit since the start (card over its line): {}, asked to let go {:.0} MB, let go {:.0} MB, \
+             {} old enough copies looked at",
+            s[0],
+            mb(s[1]),
+            mb(s[2]),
+            s[3],
+
         );
     }
     {
