@@ -554,3 +554,23 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
 - The state that stands for the user: the small-texture admission (the
   white-eye fix, verified) with the 82% room line - the configuration that
   measured 9.2-11.7 fps. The clean-build run in flight closes the loop.
+
+### Addendum 17 (2026-11-30, the clean-build verdict and the small-texture cap)
+- The clean-build run (log 140903): the white-eye fix fired 151,000 times -
+  and that volume is now part of the pressure: the pool sat at 6,785 MB
+  (weighed 7,506 against the 4,285 line), deeper over the budget than the
+  integrated run's 6,040, and the comparable scene (3,343 draws a frame
+  against the baseline's 3,122) ran at 6.0 fps with 152-172 ms frames -
+  between the integrated 9.2-11.7 and the over-admission run's 3.5. The
+  user's report from it: the robbery scene's aim hold did not engage and
+  the gun did not fire (an input defect at 6 fps - a hold spans 1-2 frames
+  there; the next run carries the pad logging to see it), and the earlier
+  cutscene's attached props (gun, bag, hoodie) were not visible until
+  later - the same late-arrival class.
+- The fix refined: the small-texture admission is now bounded -
+  VICTORY_SMALL_TEXTURE_CAP_MB (256 default; 0: no cap). The running total
+  of admitted small bytes counts against it; past it, small textures hold
+  as before. The eyes and the first wave of details are inside the cap
+  many times over; the mid-game flood of tiny uploads is not, so the pool
+  keeps the integrated run's depth while the white-eye class stays fixed.
+  gpu tests 595 green; the exe rebuilt.

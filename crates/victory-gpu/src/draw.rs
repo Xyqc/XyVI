@@ -995,6 +995,28 @@ fn small_texture_kb() -> usize {
         std::env::var("VICTORY_SMALL_TEXTURE_KB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64)
     })
 }
+/// The bytes the small-texture admissions have committed this run: they are
+/// tiny each, but there were 151,000 of them in one run, and their total was
+/// part of what pushed the pool past the card. Bounded by
+/// `VICTORY_SMALL_TEXTURE_CAP_MB` (256; 0: no cap).
+static SMALL_ADMITTED_BYTES: AtomicU64 = AtomicU64::new(0);
+fn small_room(reserve: u64) -> bool {
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let cap_mb = *CAP.get_or_init(|| {
+        std::env::var("VICTORY_SMALL_TEXTURE_CAP_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256)
+    });
+    if cap_mb == 0 {
+        return true;
+    }
+    let cap = cap_mb << 20;
+    let prev = SMALL_ADMITTED_BYTES.fetch_add(reserve, Ordering::Relaxed);
+    if prev + reserve <= cap {
+        true
+    } else {
+        SMALL_ADMITTED_BYTES.fetch_sub(reserve, Ordering::Relaxed);
+        false
+    }
+}
 
 /// First uploads are bounded in one window so a whole frame of faces cannot
 /// commit together. The room check charges the texture's actual bytes: a
@@ -3809,7 +3831,10 @@ impl State {
                         // holding them back is what showed white eyes in
                         // cutscenes (2026-11-30). `VICTORY_SMALL_TEXTURE_KB`,
                         // 64 by default; 0 leaves them held as before.
-                        if small_texture_kb() > 0 && reserve <= (small_texture_kb() << 10) as u64 {
+                        if small_texture_kb() > 0
+                            && reserve <= (small_texture_kb() << 10) as u64
+                            && small_room(reserve)
+                        {
                             let n = HEAP_TEXTURES_SMALL_FULL.fetch_add(1, Ordering::Relaxed) + 1;
                             if n == 1 || n.is_multiple_of(250) {
                                 tracing::info!(
