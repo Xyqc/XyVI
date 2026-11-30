@@ -804,3 +804,27 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   scene against the Addendum 22 baselines (5.6-7.5 fps, pool 6,564 MB).
 - Next queued: #3750 (the evictor aside, VICTORY_SLOT_EVICT_ASIDE) - the
   wall's fix; the port plan is in Addendum 23.
+
+### Addendum 25 (2026-11-30, #3750 ported: the evictor off the submitting thread)
+- PR #3750 (the wall's fix) is ported (92ec5d53, gpu 599 green): the
+  slot evictor's look runs on a thread of its own
+  (VICTORY_SLOT_EVICT_ASIDE, on) - the table held 4,096 entries a part,
+  the choice carried out at the next submission's sweep, every victim
+  looked at once more first (descriptor.rs slots_still_evictable +
+  HostHeap::slot_still_evictable + resource.rs slot_still_victim; our
+  tabled_lately covers the PR's ok re-check). Upstream's reason: with
+  the card over its line the look burned 28-79 ms a second ON the
+  submitting thread - on our 6 GB card with the pool at 6.5 GB, inside
+  the 130-180 ms frames. Our slot_evict keeps the Addendum-19
+  slot_plan_used line; evict_slots returns one u64 on this base (the
+  PR's (reset, busy) pair adapted); slot_evict_aside is the OnceLock
+  pattern (no toggled! macro on this base). A flush still looks inline.
+- The preload finished (54,026 of 54,026 book items at 2,930 s, ~49
+  min); the game launches after it for the user's aim verification.
+- The next build carries, in order landed: the aim fix (dce5603f), the
+  #3809 chain (5ac3ac1a), the lane-mask shader fix (90c9276b), cool_fox
+  #166 (a2539423: 16 MiB blocks + the free-piece fill), and #3750
+  (92ec5d53: the evictor aside). It builds as soon as the game closes;
+  the measured run at the robbery scene follows, against the Addendum
+  22 baselines (5.6-7.5 fps, pool 6,564 MB total) and the goal's 15
+  average fps.
