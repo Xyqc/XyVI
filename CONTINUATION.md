@@ -768,3 +768,39 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
 - The preload wrapper scripts/play-preload-3060.ps1 committed: the
   full-book preload with the measured-good settings in a visible window
   (the Esc UI needs one); the preload is running as this was written.
+
+### Addendum 24 (2026-11-30, #166 and the lane-mask fix landed; the audio verdict)
+- The victory-shader suite came back 395 green on Windows with the
+  lane-mask fix in; committed as 90c9276b and pushed.
+- cool_fox #166 is ported (a2539423, gpu 597 green incl. the new
+  smaller_blocks_keep_as_many_bytes_empty test): the texture block size
+  switch (VICTORY_TEXTURE_BLOCK_MB, 4-64 MiB power of two; the profile
+  launcher carries 16 for this card per their measured recipe - RTX
+  5060 8 GB: the cell's frame 93/101 ms instead of 111/280), kept-block
+  counts scaled to 64 MiB equivalents, in-use blocks cut before empty
+  ones, and a texture that fits a FREE PIECE of the blocks is made while
+  the card has no room for new ones (VICTORY_FILL_FREE_PIECES, on;
+  Lucia's-jumpsuit class: a slot null from the first world frame while
+  1.3 GB stood stranded free in pieces). A free-piece texture whose
+  piece was taken meanwhile is held back (MISSED counter). Our base's
+  free_bytes accounting and take_from/short_ahead making-ahead machinery
+  were adapted (making-ahead suppressed while only-free holds).
+- The audio-sync verdict (the user's standing ask): the title's
+  xaudio2_9.dll imports pass through to the host's real XAudio2 (the
+  host.rs allow-list's comment: "Same APIs as the console's (XAudio2
+  ordinal 1 is XAudio2Create on both)") - the audio already runs on the
+  host's clock; there is no emulated audio clock to re-point. The
+  desync felt at low fps is the video lagging real-time audio (cutscene
+  frames render 100+ ms late); bink.rs is a movie SKIPPER
+  (VICTORY_SKIP_BINK), not a sync lever. Measurement tool:
+  VICTORY_AUDIO_CAPTURE=<file.wav> records what plays (process
+  loopback). Awaiting the user's specific symptom (cutscene lipsync /
+  gameplay music / crackle) to direct anything further.
+- The preload ran 19:00->50,000 of 54,026 book items by 17:19; the game
+  auto-starts after it for the user's aim verification (aim = hold the
+  RIGHT MOUSE BUTTON; the running build has the aim fix dce5603f, not
+  #3809/#166). The next build (with #3809, the lane-mask fix and #166)
+  waits for the game to close, then the measured run at the robbery
+  scene against the Addendum 22 baselines (5.6-7.5 fps, pool 6,564 MB).
+- Next queued: #3750 (the evictor aside, VICTORY_SLOT_EVICT_ASIDE) - the
+  wall's fix; the port plan is in Addendum 23.
