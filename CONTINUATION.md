@@ -618,3 +618,24 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
 - #2038 (the pool's idle spares dropped over budget, 649 lines) sits on
   the new base's SPARES/with_budget machinery this base may not have - its
   assessment is the next session's first item, after this run's verdict.
+
+### Addendum 20 (2026-11-30, the evictor run's verdict)
+- The run with the ported #3454 (log ~1517xx): the pool's in-use came DOWN
+  to 5,787 MB (the deepest-yet 7,337 of the last run) - the evictor
+  engaging over the driver's budget is the plausible cause. The fps:
+  6.4 in the tail windows (1,323 draws, a lighter scene), preparing
+  90.9 ms with copies at 47.1 - the copy wall was back up in these
+  windows. The evictor's own words are in the log for the record.
+- The day's iteration arc, honestly: the integrated tree's 9.2-11.7
+  remains the best measured state; the room-knob run 3.5; the uncapped
+  small-texture run 6.0 at 3,343 draws; the capped run 6.0 at 858 draws;
+  the evictor run 6.4 at 1,323 draws. The scene states differ too much
+  across runs for the fps to attribute cleanly; the component metrics
+  (copies, refreshes, pool depth) carry the comparisons.
+- The standing walls and the queued work: the pool over the card's
+  budget with the system's blind demotion (the #2038 pool-spare release
+  and the list-trim port are the recorded next steps), the input-defect
+  trace (VICTORY_GAMEPAD_LOG=1 ran in the capped run's log), the
+  audio-sync work (the audio tracks the game's clock, not the frame
+  rate - the user's ask), and the loading-time work (the pipeline
+  library's preload, one-time per build).
