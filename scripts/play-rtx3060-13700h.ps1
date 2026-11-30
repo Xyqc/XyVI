@@ -58,6 +58,13 @@ $profile = @{
     # near-black. Raise the floor and the ambient level until real lighting
     # computes translate; the F1 menu keeps the items for live A/B.
     VICTORY_AMBIENT_LEAST = '0.25'; VICTORY_AMBIENT = '1.0'
+    # Blocks of 16 MiB for the textures (VICTORY_TEXTURE_BLOCK_MB; cool_fox
+    # #166's measured recipe for NVIDIA cards of 10 GB or less: RTX 5060
+    # 8 GB prologue, the cell's frame 93/101 ms instead of 111/280, blocks
+    # 2.3 GB with 0.3 GB free instead of a third of them free in pieces).
+    # A block goes back to the card only when it is empty, and smaller ones
+    # empty out more often on a card over its budget.
+    VICTORY_TEXTURE_BLOCK_MB = '16'
 }
 # The ray-tracing paths the profile normally leaves off (-RT: VICTORY_RT=1).
 # The builder's arenas would ask up to VICTORY_MEMORY_CARD_MB of the card

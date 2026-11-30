@@ -3765,6 +3765,11 @@ fn host_texture_as(
             return Some((t, true));
         }
     }
+    // The texture pass's free-pieces path, on a card over its budget (cool_fox
+    // #166): no texture of its own in place of a piece the pool had not.
+    if crate::pool::only_free() {
+        return None;
+    }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
