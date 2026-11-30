@@ -1153,3 +1153,31 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
   suite reruns now that the lock is free. The game is NOT launched
   (the user's instruction) - the launch waits for the go.
 - The FULL WORKSPACE SUITE ran green after the exe lock released (27 suites, zero failures: gpu 599, shader 395, hle 200, the rest ~300) - the day's tree is certified end to end. The instrumented exe is pre-built (21:26:33); the game launch waits for the user's go.
+
+### Addendum 38 (2026-11-30, THE SAVE FIX: XGameSaveFiles through the object vtable)
+- THE ROOT CAUSE, from upstream's xgamesave.rs diffed against ours:
+  their vtable is Methods<41> with THREE MORE SLOTS than ours -
+  files_folder_async (0xf0, XGameSaveFilesGetFolderWithUiAsync),
+  files_folder_result (0xf8), files_quota (0x100) - the GDK directs
+  titles to save through XGameSaveFiles (the file-based saves: the
+  title gets a FOLDER and writes save files with Win32 FileIO). The
+  title (2026) asks for its save folder through the save object's
+  vtable slot 0xf0 - OUR TABLE WAS Methods<30>, ENDING AT 0xe8: the
+  ask hit past the table and the save system never got a folder - no
+  writes, ever. The reads worked through the XGameSave slots we have.
+- THE FIX (0b79b505, hle 200 green): upstream's with_spare ported to
+  xgameruntime.rs (a vtable of N entries: the known methods, then
+  missing::<i> handlers, so a newer title's extra methods LOG instead
+  of jumping into whatever follows), and the three files_* methods
+  ported: the folder is saves\\files\\<user>\\<config> (apart from the
+  container saves), created and MOUNTED AS A DRIVE LETTER
+  (files::mount - the storage drive machinery we already have), the
+  path returned as the async result (NUL included), and the quota
+  (XGameSaveFilesGetRemainingQuota, slot 0x100) answers from the
+  folder's bytes against QUOTA. The title's Win32 FileIO writes land
+  as real host files - the saves persist.
+- The instrumentation commits were verified log-only (semantically
+  identical); the container write family (create_update/write_blob/
+  submit) was never entered because the save went through the FILES
+  family whose slots did not exist on our table.
+- The exe rebuilt (22:00:52). The launch waits for the user.
