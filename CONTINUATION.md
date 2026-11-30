@@ -1055,3 +1055,18 @@ The intermediate sizes help drivers that allow >1M heaps, but on NVIDIA (1M cap,
 - The room-line A/B needs no code: VICTORY_TEXTURE_ROOM_PERCENT is
   read by resource.rs room_line (82 in the launcher; the A/B runs at
   60 then 45-55 as separate measured runs if the lows stay under 15).
+
+### Addendum 34 (2026-11-30, the preload's honest ETA: 4.5-9 hours)
+- The pipeline phase's rate: 1,000 of 88,610 at 372 s (2.7/s at the
+  batch's start; the previous pass's steady rate 334/min = 5.6/s). The
+  honest ETA: 4.5-9 hours from 19:28 - the book's pipelines are made
+  overnight; the game auto-starts after. The user's play session (the
+  measured run for Addendum 35) waits for it.
+- The shader-cache phase finished fast: 25,777 shaders cached at 424 s
+  (the translations banked; the 208 refusals read in Addendum 32).
+- The verdicts in hand: the aim FIXED, the white screen GONE (the
+  user). The run after the preload measures: the fps average and the
+  1% lows (the first-bind spikes should collapse; the residency-thrash
+  class may need the VICTORY_TEXTURE_ROOM_PERCENT A/B at 60 then 45-55),
+  the copies line (the memo measured 6.5 ms), the pool depth, and the
+  particle squares (SMALL_TEXTURE_KB=1024).
