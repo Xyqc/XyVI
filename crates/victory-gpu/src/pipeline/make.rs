@@ -52,6 +52,9 @@ pub(crate) struct Pending {
     /// The last title frame a draw asked for it and found it not made
     /// ([`newest`]).
     asked_frame: AtomicU64,
+    /// What draws have waited for it as a pass over the screen, over all
+    /// frames (microseconds; the budget once in all, [`wait`]).
+    screen_waited_us: AtomicU64,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -316,6 +319,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
+            screen_waited_us: AtomicU64::new(0),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -579,9 +583,35 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_SCREEN_WAIT_EVERY_FRAME=1`: a pass over the screen is waited for
+/// up to the screen's budget in every frame that draws it, for as long as it
+/// is not made, as before. Off by default ([`wait`]).
+fn screen_wait_every_frame() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_WAIT_EVERY_FRAME").is_some_and(|v| v == "1"))
+}
+
 /// Waits for `p` while frame `frame` has budget left.
+///
+/// A pass over the screen is waited for up to the screen's budget once in
+/// all, not in every frame that draws it: one still not made after that
+/// waits as other draws do, within the frame's budget for them
+/// (`VICTORY_SCREEN_WAIT_EVERY_FRAME=1`: the screen's budget every frame,
+/// as before). A pass the title draws every frame (the pause menu's map)
+/// whose pipeline is not made within the budget held each frame for the
+/// budget again, for as long as it was not made: 9 to 10 s a frame on the
+/// map, the game seen as frozen (#3059, #3467; upstream #3788).
 fn wait(p: &Pending, frame: u64) {
-    let screen = p.screen && screens_first();
+    let as_screen = p.screen && screens_first();
+    let every_frame = screen_wait_every_frame();
+    // What is left of this pass's own allowance; none once it is spent: the
+    // pass then waits as other draws do.
+    let allowance = if as_screen && !every_frame {
+        Some(screen_budget().saturating_sub(Duration::from_micros(p.screen_waited_us.load(Ordering::Relaxed))))
+    } else {
+        None
+    };
+    let screen = matches!(allowance, Some(a) if !a.is_zero());
     let budget = if screen { screen_budget() } else { wait_budget() };
     if budget.is_zero() {
         return;
@@ -596,7 +626,11 @@ fn wait(p: &Pending, frame: u64) {
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1);
+        // A pass over the screen: no more than what is left of its allowance.
+        let left = match allowance {
+            Some(a) if screen => budget.saturating_sub(spent.1).min(a),
+            _ => budget.saturating_sub(spent.1),
+        };
         if shared {
             spent.1 += left;
         }
@@ -618,13 +652,29 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
+    let screen_before = if screen {
+        Some(Duration::from_micros(p.screen_waited_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed)))
+    } else {
+        None
+    };
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
+            all_ms = (screen_before.unwrap_or_default() + waited).as_millis() as u64,
             made = p.made.get().is_some(),
             shaders = ?p.shaders,
             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
         );
+    }
+    if let Some(before) = screen_before {
+        if p.made.get().is_none() && before < screen_budget() && before + waited >= screen_budget() {
+            tracing::info!(
+                ms = (before + waited).as_millis() as u64,
+                frame,
+                shaders = ?p.shaders,
+                "a pass over the screen waited for its whole budget in all, its pipeline not made: later frames wait for it as for other draws until it is made (VICTORY_SCREEN_WAIT_EVERY_FRAME=1: the whole budget every frame)"
+            );
+        }
     }
     {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
@@ -939,6 +989,39 @@ mod tests {
 
         bad.make_with(|| panic!("the refused pipeline should stay complete"));
         assert!(matches!(bad.made.get(), Some(None)));
+    }
+
+    /// A pass over the screen that is not made is waited for its budget once
+    /// in all, not in every frame that draws it: then as other draws are
+    /// (upstream #3788). `wait` reads the 10 s screen budget from its env
+    /// var, so the test pre-spends all but 100 ms of it.
+    #[test]
+    fn a_pass_over_the_screen_holds_frames_for_its_budget_once_in_all() {
+        // The shared frame budgets are per frame: frames later than any other
+        // test used, so this test's frames have budgets of their own.
+        static NEXT: AtomicU64 = AtomicU64::new(u64::MAX - (1 << 32));
+        let screen = screen_budget();
+        let draw = wait_budget();
+        let mut p = Pending::new(Vec::new(), None);
+        p.screen = true;
+        p.screen_waited_us
+            .store(u64::try_from(screen.as_micros()).unwrap() - 100_000, Ordering::Relaxed);
+        let began = Instant::now();
+        wait(&p, NEXT.fetch_add(5, Ordering::Relaxed));
+        let took = began.elapsed();
+        assert!(took >= Duration::from_millis(90), "the first frame waits the allowance left: {took:?}");
+        assert!(took < draw, "and no more than the frame's budget beside it: {took:?}");
+        // The charge is what was waited: the allowance is spent.
+        assert_eq!(p.screen_waited_us.load(Ordering::Relaxed), u64::try_from(screen.as_micros()).unwrap());
+        assert!(p.made.get().is_none());
+        // The next frame waits as other draws do, within the draw budget
+        // (the pipeline is never made here, so the whole of it).
+        let began = Instant::now();
+        wait(&p, NEXT.fetch_add(5, Ordering::Relaxed));
+        let took = began.elapsed();
+        assert!(took >= draw.saturating_sub(Duration::from_millis(60)), "the second frame waits as a draw: {took:?}");
+        // And no more was charged to the screen allowance.
+        assert_eq!(p.screen_waited_us.load(Ordering::Relaxed), u64::try_from(screen.as_micros()).unwrap());
     }
 
     /// A pipeline left out on purpose (a ray-tracing resolve without the structure builder)
