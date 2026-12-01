@@ -1110,6 +1110,63 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
 }
 
+/// Whether a [`Tracked::take`] asks about its range a line of the guards'
+/// notes (64 blocks, a word of [`PUBLISHED`]) at a time, the lines nothing
+/// wrote since an asking noted them apart from the rest
+/// (`VICTORY_HEAP_ASK_LINES`, on; `=0` off: the range in one asking, as
+/// before).
+///
+/// A round of the descriptor heaps' records ([`crate::descriptor::sync_heaps`])
+/// asked about all of a heap each time: one hold of it all ([`Asking`]), and
+/// walks over all its lines, every stripe's lock taken beside the title's
+/// write faults, for the few blocks a round finds written. 28 ms a frame of
+/// "asking" for 327 blocks (upstream #4653).
+///
+/// What a line known by its bits answers is what [`writes`] of it answers,
+/// from the journal and with nothing guarded again. A write after the look
+/// leaves its block open and unpublished: the next take asks about its line.
+fn ask_lines() -> bool {
+    crate::toggled!("VICTORY_HEAP_ASK_LINES")
+}
+
+/// [`writes`]' pages of view memory `[from, to)` ([`ask_lines`]): of each run
+/// of lines alike, known by their bits or not, one asking, in order.
+fn writes_by_lines(from: usize, to: usize) -> Option<Vec<(usize, u64)>> {
+    let whole = || writes(from, to, true).map(|(_, pages)| pages);
+    if !light() {
+        return whole();
+    }
+    let (first, last) = (from / BLOCK, to.div_ceil(BLOCK));
+    let known = |word: usize| {
+        let these = in_word(word * 64, first, last);
+        PUBLISHED.word(word) & !BESIDE.word(word) & these == these
+    };
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut word = first / 64;
+    while word * 64 < last {
+        let alike = known(word);
+        let mut past = word + 1;
+        while past * 64 < last && known(past) == alike {
+            past += 1;
+        }
+        runs.push(((word * 64 * BLOCK).max(from), (past * 64 * BLOCK).min(to)));
+        word = past;
+    }
+    if runs.len() < 2 {
+        return whole();
+    }
+    let mut pages = Vec::new();
+    for (start, end) in runs {
+        match writes(start, end, true) {
+            Some((_, found)) => pages.extend(found),
+            // (What the runs before guarded again is noted in the journal,
+            // which the whole range's asking reads.)
+            None => return whole(),
+        }
+    }
+    Some(pages)
+}
+
 impl Tracked {
     /// Takes changed pages of `[from, to)`, cut to the tracked range. A
     /// partial page stays changed so a later take can read its other bytes.
@@ -1118,7 +1175,8 @@ impl Tracked {
         if from >= to {
             return Vec::new();
         }
-        let Some((_, pages)) = writes(from, to, true) else {
+        let pages = if ask_lines() { writes_by_lines(from, to) } else { writes(from, to, true).map(|(_, pages)| pages) };
+        let Some(pages) = pages else {
             return Vec::new();
         };
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
@@ -4588,6 +4646,37 @@ mod tests {
         assert_eq!(guard(one, one + SIZE), Some(vec![pages(one, 0)]), "written through this view, checked second");
         assert_eq!(guard(one, one + SIZE), Some(Vec::new()));
         assert_eq!(guard(two, two + SIZE), Some(Vec::new()));
+        drop_views(section, &[one, two], SIZE);
+    }
+
+    /// Taking a tracked range by its lines' bits answers as taking it whole
+    /// does. A guarded view of three words of blocks is written in all and
+    /// taken once; then one block is written again, and the next take —
+    /// which asks a line of the guards' notes at a time, the words around
+    /// the block known by their bits — finds that block and nothing else.
+    #[test]
+    fn a_take_by_lines_finds_the_block_written_again() {
+        const SIZE: usize = 3 * 64 * BLOCK;
+        let (section, one, two) = two_views(SIZE);
+        let tracked = Tracked { start: one, end: one + SIZE, seen: Mutex::new(Default::default()) };
+        assert_eq!(guard(one, one + SIZE).map(|v| v.len()), Some(SIZE / BLOCK));
+        for block in 0..SIZE / BLOCK {
+            // SAFETY: a view, opened by the handler.
+            unsafe { ((one + block * BLOCK) as *mut u8).write(1) };
+        }
+        let first = tracked.take(one, one + SIZE);
+        let covered = |ranges: &[(usize, usize)]| {
+            ranges.iter().map(|&(start, end)| start / PAGE..end.div_ceil(PAGE)).flatten().collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(covered(&first).len(), SIZE / BLOCK, "everything written is taken");
+        assert!(tracked.take(one, one + SIZE).is_empty(), "and only once");
+        // One block written again: its word alone is no longer known by its
+        // bits, the range is split into three runs, and only the middle one
+        // is walked.
+        // SAFETY: a view, opened by the handler.
+        unsafe { ((one + 100 * BLOCK) as *mut u8).write(2) };
+        let again = tracked.take(one, one + SIZE);
+        assert!(!again.is_empty() && again.iter().all(|&(start, end)| one + 100 * BLOCK <= start && end <= one + 101 * BLOCK), "{again:?}");
         drop_views(section, &[one, two], SIZE);
     }
 
