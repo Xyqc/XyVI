@@ -576,11 +576,6 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
-/// Once a second, before a submission starts: lets go of what nothing
-/// names any more (copies of windows of title memory, staging buffers,
-/// host copies of textures the title fills).
-/// `VICTORY_SWEEP=0` keeps everything, as before.
-fn sweep() {
 /// Pressure-only retirement of idle host lists and oversized fetch buffers.
 /// A process-wide opt-out for matched measurements and compatibility diagnosis.
 fn idle_reclaim() -> bool {
@@ -588,6 +583,13 @@ fn idle_reclaim() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_IDLE_RECLAIM").is_none_or(|v| v != "0"))
 }
 
+/// Once a second, before a submission starts: lets go of what nothing
+/// names any more (copies of windows of title memory, staging buffers,
+/// host copies of textures the title fills).
+/// `VICTORY_SWEEP=0` keeps everything, as before.
+/// With [`sweep_off_thread`] the pass itself ([`sweep_pass`]) is only asked
+/// for here, and runs on the sweep's thread ([`sweeper`]).
+fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
     static ON: OnceLock<bool> = OnceLock::new();
@@ -607,23 +609,43 @@ fn idle_reclaim() -> bool {
     {
         return;
     }
-    // Pressure-only retirement of idle host lists (the lists' allocators and
-    // scratch are card-adjacent memory; the memory-stack trim's pressure
-    // path, `VICTORY_IDLE_RECLAIM`, on by default).
-    if idle_reclaim() {
-        crate::list::trim_idle(now);
+    if sweep_off_thread() && sweeper::ask(now) {
+        return;
     }
+    sweep_pass();
+}
+
+/// The whole sweep off the submitting thread ([`sweeper`],
+/// `VICTORY_SWEEP_OFF_THREAD=1`), except with `VICTORY_UPCOPY_CHECK=1`,
+/// whose look needs the card at rest before the sweep.
+fn sweep_off_thread() -> bool {
+    sweeper::on() && !upcheck::on()
+}
+
+/// [`sweep`]'s work: on the submitting thread, or on the sweep's thread
+/// ([`sweeper`]), where its steps are the slices ([`sweeper::slice`]; on
+/// any other thread that does nothing).
+fn sweep_pass() {
+    use sweeper::slice;
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
+    slice("the pressure trims");
     if crate::residency::pressured() {
+        if idle_reclaim() {
+            crate::list::trim_idle(now_ms());
+        }
         trim_spare_uploads();
         trim_spare_chunks();
     }
+    slice("the blocks' room and the memory line");
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
+    slice("the windows");
     crate::shadow::let_go_idle();
+    slice("the staging buffers");
     crate::texture::let_go_idle();
+    slice("the textures");
     crate::resource::let_go_idle();
 }
 
@@ -4801,6 +4823,7 @@ mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
+pub(crate) mod sweeper;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
@@ -6939,7 +6962,13 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
+        if sweep_off_thread() {
+            // Only a word to the sweep's thread, whatever is in the air, and
+            // no settle for it: why that holds is said at [`sweeper`].
+            let asked = std::time::Instant::now();
+            sweep();
+            sweeper::submit_side(asked.elapsed());
+        } else if !behind {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }

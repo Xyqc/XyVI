@@ -761,7 +761,8 @@ fn log_memory_map() {
 
 /// Logs where the memory is: the process and the PC, then what this crate
 /// holds by kind (alive now), then the host buffers made since the start.
-fn log_memory() {
+/// With `VICTORY_SWEEP_OFF_THREAD=1` on the sweep's thread ([`log`]).
+pub(crate) fn log_memory() {
     use std::sync::atomic::Ordering::Relaxed;
     let mb = |v: u64| v as f64 / (1 << 20) as f64;
     let (working, private) = process_memory();
@@ -833,24 +834,6 @@ fn log_memory() {
     if crate::resource::SLOT_EVICT[0].load(Relaxed) > 0
         || crate::resource::SLOT_STATE[0].load(Relaxed) > 0
     {
-        let [evicted, evicted_bytes, slots_back, remade, remade_fast, away_tenths, gave_up, picks] =
-            crate::resource::SLOT_EVICT.each_ref().map(|n| n.load(Relaxed));
-        let [on, idle, kept, blocked] =
-            crate::resource::SLOT_STATE.each_ref().map(|n| n.load(Relaxed));
-        tracing::info!(
-
-            "memory of streamed-out textures: host copies of placed textures the title fills whose memory is not mapped \
-             now {:.0} MB, of them {:.0} MB still shown by a slot (estimates from every 16th); since the start the sweep \
-             let go {} such copies first ({:.0} MB; VICTORY_SWEEP_UNMAPPED=0: not); slots given up as streamed out {} \
-             shown the neutral texture, {} of them put first in the queue when their memory came back \
-             (VICTORY_GONE_NEUTRAL=0: null, as before)",
-            mb(census[8]),
-            mb(census[9]),
-            out[0],
-            mb(out[1]),
-            gone[0],
-            gone[1],
-        );
         let stood = crate::descriptor::host::NEUTRAL_KINDS.each_ref().map(|n| n.load(Relaxed));
         tracing::info!(
             "texture slots shown a gray stand-in since the start, by kind: 2D {} 1D {} 3D {} cube {} \
@@ -859,45 +842,6 @@ fn log_memory() {
             stood[1],
             stood[2],
             stood[3],
-        );
-        tracing::info!(
-            "texture memory kept: soft budget {} (VICTORY_TEXTURE_SOFT_MB), sweeps past it {}; empty texture blocks kept now at most {} (VICTORY_SPARE_BLOCKS)",
-            crate::resource::soft_budget().map_or("off".to_owned(), |b| format!("{} MB", b >> 20)),
-            crate::resource::SOFT_SWEEPS.load(Relaxed),
-            crate::pool::spares_now(),
-        );
-        let h = crate::resource::unmapped_holders();
-        tracing::info!(
-            "what holds host copies of placed textures whose memory is not mapped now (every 4th): all {} {:.0} MB; \
-             a list not reset {} {:.0} MB; another reference (slot, transition, twin) {} {:.0} MB; never asked for {} \
-             {:.0} MB; asked for within 5 s {} {:.0} MB; within 5-30 s {} {:.0} MB; written by the host {} {:.0} MB; \
-             held by nothing, idle 30 s+ {} {:.0} MB",
-            h[0],
-            mb(h[1]),
-            h[2],
-            mb(h[3]),
-            h[4],
-            mb(h[5]),
-            h[6],
-            mb(h[7]),
-            h[8],
-            mb(h[9]),
-            h[10],
-            mb(h[11]),
-            h[12],
-            mb(h[13]),
-            h[14],
-            mb(h[15]),
-        );
-        let s = crate::resource::SWEEP_LIMITED.each_ref().map(|n| n.load(Relaxed));
-        tracing::info!(
-            "sweeps with a limit since the start (card over its line): {}, asked to let go {:.0} MB, let go {:.0} MB, \
-             {} old enough copies looked at",
-            s[0],
-            mb(s[1]),
-            mb(s[2]),
-            s[3],
-
         );
     }
     {
@@ -1541,7 +1485,13 @@ pub(crate) fn log(frames: f64) {
         .map(|r| format!("thread {} {:.0} ms in {:.0} calls", r.0, r.1 as f64 / 1e6 / frames, r.2 as f64 / frames))
         .collect();
     tracing::info!("  list calls by thread: {} threads; {}", recorders.len(), busiest.join(", "));
-    log_memory();
+    // The census (45-60 ms every ~5 s, much of it under the table of
+    // textures' lock, walking, 5600X, 2026-11-30) was the submitting
+    // thread's, or the present's; with `VICTORY_SWEEP_OFF_THREAD=1` it is the
+    // sweep's thread's, its lines a moment after these.
+    if !crate::host::sweeper::ask_census() {
+        log_memory();
+    }
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));

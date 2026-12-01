@@ -2771,7 +2771,8 @@ fn empty_working_set() -> bool {
 /// it; a thread that asked for it and has not yet recorded its use (which
 /// makes the list or the slot hold it) is protected by that idle time alone.
 /// Every caller uses it at once, within the title's call.
-/// Called before a submission starts, by the thread that submits.
+/// Called before a submission starts, by the thread that submits, or by the
+/// sweep's thread (`crate::host::sweeper`, why that holds is said there).
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
@@ -2821,6 +2822,8 @@ pub(crate) fn let_go_idle() {
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
+    // (Measured on the sweep's thread, `crate::host::sweeper`.)
+    let held = std::time::Instant::now();
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
@@ -2976,12 +2979,15 @@ pub(crate) fn let_go_idle() {
     // 07: the hang of every run with `VICTORY_SLOT_EVICT=1` as soon as the
     // card passed its line).
     drop(all);
+    crate::host::sweeper::held(crate::host::sweeper::Held::TexturesLook, held);
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
     // Memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0): `VICTORY_SLOT_EVICT=1`; without it, nothing.
     let slot_idle_ms = if flush != 0 { flush_idle_ms(flush).1 } else { idle_ms };
+    // (On the sweep's thread a slice of its own, with no lock held.)
+    crate::host::sweeper::slice("the slot eviction");
     let (slot_went, slot_bytes) = slot_evict(memory, slot_idle_ms, IDLE_FRAMES, flush);
     if flush == FLUSH_HARD {
         let (staged, staged_bytes) = crate::texture::let_go_staging(flush_idle_ms(flush).0);
@@ -3228,17 +3234,39 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         return (0, 0);
     };
     let job = SlotJob { need, evict_idle_ms: idle_ms, frames, frame, cutoff, protect_ms: PROTECT_MS, flush };
-    // A flush (F7, F8) says at once what it let go, so it looks here.
-    if !forced && slot_evict_aside() {
+    // A flush (F7, F8) says at once what it let go, so it looks here; so
+    // does the sweep's own thread (`VICTORY_SWEEP_OFF_THREAD`), already off
+    // the submitting thread, which hands its look on to no other.
+    let here = crate::host::sweeper::here();
+    if !forced && slot_evict_aside() && !here {
         slot_look_aside(job);
         return (0, 0);
     }
-    // Held to the end: a texture leaves the table before it is freed, under
-    // this lock (`Drop for Resource`).
-    let all = textures();
+    // On the sweep's thread a part of the table at a time, as aside, with a
+    // slice between parts: a texture leaves the table before it is freed,
+    // under this lock (`Drop for Resource`), and held to the end of the
+    // whole table (some 24 ms standing, 2026-11-30) it stood every title
+    // thread that made or released a texture behind a thread below normal.
+    // What the look finds is looked at again under the lock before it goes
+    // (`slot_apply`), so a table that changes between parts changes nothing.
+    // Elsewhere the whole table under one hold, as before.
+    let most = if here { SLOT_LOOK_PART } else { usize::MAX };
     let mut look = SlotLook::default();
-    for &at in all.iter() {
-        slot_look(at, &job, &mut look);
+    let mut from = 0usize;
+    loop {
+        let all = textures();
+        let held = std::time::Instant::now();
+        let (part, next) = table_part(&all, from, most);
+        for &at in &part {
+            slot_look(at, &job, &mut look);
+        }
+        drop(all);
+        crate::host::sweeper::held(crate::host::sweeper::Held::SlotLook, held);
+        crate::host::sweeper::slice("the slot eviction's look at the textures");
+        match next {
+            Some(next) => from = next,
+            None => break,
+        }
     }
     if look.copies.is_empty() {
         said(format!("asked for {} bytes but no idle candidate: every texture the title fills was used within the idle time or its copy is held by a list", need >> 20));
@@ -3318,7 +3346,10 @@ fn slot_choose(look: SlotLook, job: &SlotJob) -> Vec<SlotVictim> {
     if copies.is_empty() {
         return Vec::new();
     }
+    let held = std::time::Instant::now();
     let (slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, job.frame, job.cutoff);
+    crate::host::sweeper::held(crate::host::sweeper::Held::Heaps, held);
+    crate::host::sweeper::slice("the slot eviction's evicting");
     SLOT_STATE[3].store(raws.len() as u64, Relaxed);
     SLOT_STATE[2].store(blocked, Relaxed);
     SLOT_STATE[1].store(kept, Relaxed);

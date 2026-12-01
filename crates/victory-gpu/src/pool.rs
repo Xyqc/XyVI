@@ -67,6 +67,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // A busy allocator observes the new limit on its next allocation or tick.
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
+    } else {
+        crate::host::sweeper::skipped();
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
@@ -81,6 +83,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             STAGING_KEPT.min(limit)
         };
         pool.reclaim(tick, staging_limit, true);
+    } else {
+        crate::host::sweeper::skipped();
     }
     let buffers_limit = if crate::residency::critical_commit() {
         0
@@ -92,6 +96,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     for buffers in [&UPLOADS, &SHARED] {
         if let Ok(mut pool) = buffers.try_lock() {
             pool.reclaim(tick, buffers_limit, true);
+        } else {
+            crate::host::sweeper::skipped();
         }
     }
     if stats_on() {
