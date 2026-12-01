@@ -972,6 +972,14 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
     owned(first, last).then(|| (next_asking(), of(&j)))
 }
 
+/// Whether another asking holds any of `[start, end)` now: a caller asking
+/// about it would wait for it ([`Asking::hold`]).
+pub(crate) fn would_wait(start: usize, end: usize, _guarded: bool) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+    held.iter().any(|&(a, b)| a < last && first < b)
+}
+
 /// The pages of `[start, end)` (whole pages) as last written, for pages
 /// written since tracking began: `(page number, asking)` in page order, and
 /// this asking's number, which is higher than any in the list but those the

@@ -986,8 +986,90 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 
 /// Frames after a whole upload of a texture picked by index at which its
-/// memory is looked at again, each counted from the look before.
+/// memory is looked at again, each counted from the look before. After the
+/// last the slot leaves the queue, its memory watched for writes
+/// (`crate::descriptor::retired`).
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
+
+/// Whether a look again at a slot with `looks` looks before it is its last
+/// ([`unchanged_told`]).
+fn last_look(looks: u8) -> bool {
+    RECHECK_FRAMES.get(usize::from(looks) + 1).is_none()
+}
+
+/// What a look again that found a slot as uploaded tells the queue: its
+/// next look, by [`RECHECK_FRAMES`]. After the last, `retiring` says what
+/// comes of it: watched for writes from then on
+/// (`crate::descriptor::retired`; the record holds the write tracking's
+/// asking, taken before the look); the last look made again shortly (the
+/// tracking was busy with the same memory); or `None`, done for good
+/// (`VICTORY_RETIRED_WATCH=0`, as before).
+fn unchanged_told(
+    frame: u64,
+    at: (u64, u64),
+    print: u64,
+    looks: u8,
+    uploaded: u64,
+    retiring: Option<Option<crate::descriptor::retired::Retired>>,
+) -> crate::descriptor::host::Told {
+    use crate::descriptor::host::Told;
+    match (RECHECK_FRAMES.get(usize::from(looks) + 1), retiring) {
+        (Some(&wait), _) => Told::Recheck(frame + wait, at, print, looks + 1, uploaded),
+        (None, Some(Some(retired))) => Told::Retire(crate::descriptor::retired::Retired { print, ..retired }),
+        (None, Some(None)) => Told::Recheck(frame + crate::descriptor::retired::RETRY, at, print, looks, uploaded),
+        (None, None) => Told::Done(None),
+    }
+}
+
+#[cfg(test)]
+mod recheck_schedule_tests {
+    use super::{RECHECK_FRAMES, last_look, unchanged_told};
+    use crate::descriptor::host::Told;
+    use crate::descriptor::retired::Retired;
+
+    const AT: (u64, u64) = (0x10_0000, 192 << 10);
+
+    fn retired(asked: u64) -> Retired {
+        Retired { at: AT.0, len: AT.1, print: 0, asked, printed: 576 }
+    }
+
+    /// The looks follow the schedule, and the last one (the fifth, 576
+    /// frames after the upload) hands the slot to the write tracking with
+    /// the look's fingerprint, instead of letting it go.
+    #[test]
+    fn the_last_look_retires_the_slot_to_the_write_tracking() {
+        let (mut frame, mut looks) = (RECHECK_FRAMES[0], 0u8);
+        loop {
+            let last = last_look(looks);
+            let told = unchanged_told(frame, AT, 7, looks, 0, last.then_some(Some(retired(41))));
+            match told {
+                Told::Recheck(due, at, print, next, uploaded) => {
+                    assert!(!last);
+                    assert_eq!((at, print, uploaded), (AT, 7, 0));
+                    assert_eq!(due - frame, RECHECK_FRAMES[usize::from(next)]);
+                    (frame, looks) = (due, next);
+                }
+                Told::Retire(r) => {
+                    assert!(last);
+                    assert_eq!(frame, 576);
+                    assert_eq!(looks, 4);
+                    assert_eq!((r.at, r.len, r.print, r.asked), (AT.0, AT.1, 7, 41));
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn with_the_watch_off_the_last_look_is_done_and_busy_tracking_retries() {
+        assert!(matches!(unchanged_told(576, AT, 7, 4, 0, None), Told::Done(None)));
+        match unchanged_told(576, AT, 7, 4, 0, Some(None)) {
+            Told::Recheck(due, _, 7, 4, 0) => assert_eq!(due, 576 + crate::descriptor::retired::RETRY),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
 
 /// Slots with no host texture at all admitted just over the 72% room line.
 pub(crate) static HEAP_TEXTURES_FIRST_FULL: AtomicU64 = AtomicU64::new(0);
@@ -1308,6 +1390,7 @@ impl Tells<'_> {
                 }
                 Told::Later(frame, most) => host.texture_slot_later(index, write, frame, most),
                 Told::Held(due) => host.texture_slot_held(index, write, due),
+                Told::Retire(retired) => host.texture_slot_retire(index, write, retired),
             });
             return;
         }
@@ -3551,6 +3634,9 @@ impl State {
             // Slots whose texture's memory the runtime mapped, unmapped or
             // wrote since the last pass are due again.
             host.texture_slots_remapped(frame);
+            // And those out of the queue after their last look whose memory
+            // the write tracking found written.
+            host.texture_slots_retired_written(frame);
             if baking {
                 host.texture_slots_bake_written(frame);
             }
@@ -3736,14 +3822,16 @@ impl State {
                 _ => rest(0, || host.texture_slot_checked(index)),
             };
             if let Some((at, len, print, looks, uploaded)) = checked {
+                // The last look takes the write tracking's asking first, so a
+                // write after its fingerprint is news there: the slot leaves
+                // the queue after it, watched for writes, not looked at.
+                let retiring = (last_look(looks) && crate::descriptor::retired::on())
+                    .then(|| timed(0, || crate::descriptor::retired::retire(at, len, frame)));
                 let looked = timed(0, || crate::texture::fingerprint(at, len));
                 if looked == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::UNCHANGED);
-                    tells.tell(index, write, match RECHECK_FRAMES.get(usize::from(looks) + 1) {
-                        Some(wait) => Told::Recheck(frame + wait, (at, len), print, looks + 1, uploaded),
-                        None => Told::Done(None),
-                    });
+                    tells.tell(index, write, unchanged_told(frame, (at, len), print, looks, uploaded, retiring));
                     continue;
                 }
                 if recheck_soon() {

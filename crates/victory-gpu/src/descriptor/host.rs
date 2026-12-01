@@ -1396,6 +1396,10 @@ pub(crate) struct TextureQueue {
     /// What the queue holds, for reading without the lock (the host heap
     /// keeps the same; none in tests made without a heap).
     marks: std::sync::Arc<QueueMarks>,
+    /// Slots out of the queue after their last look again, watched for
+    /// writes to their memory ([`TextureQueue::retire`]); a slot that comes
+    /// back into the queue leaves it.
+    retired: super::retired::RetiredWatch,
 }
 
 impl TextureQueue {
@@ -1413,6 +1417,7 @@ impl TextureQueue {
     fn put(&mut self, index: u32, entry: Entry) {
         debug_assert_eq!(entry.index, index);
         debug_assert_eq!(entry.flags, 0);
+        self.retired.forget(index);
         self.marks.set(index, entry.write);
         if let Some(&pos) = self.by_slot.get(&index) {
             let slot = &mut self.entries[pos as usize];
@@ -1591,6 +1596,10 @@ pub(crate) enum Told {
     Later(u64, u64),
     /// No room on the card ([`HostHeap::texture_slot_held`]): until frame.
     Held(u64),
+    /// Its last look again found it as uploaded
+    /// ([`HostHeap::texture_slot_retire`]): out of the queue, its memory
+    /// watched for writes.
+    Retire(super::retired::Retired),
 }
 
 /// The slots due, taken from the queue ([`TextureQueue::collect_due_and_census`]):
@@ -1700,6 +1709,37 @@ impl TextureQueue {
         if self.same_pos(index, write).is_some() {
             self.take_out(index);
         }
+    }
+
+    /// Slot `index` (as handed out with `write`) had its last look again in
+    /// `frame` and was as uploaded: out of the queue, as [`TextureQueue::done`],
+    /// and its memory watched for writes from then on (`super::retired`). It
+    /// went out for good: a texture the title wrote again later with nothing
+    /// to tell of it kept its old host copy for the rest of the run.
+    fn retire(&mut self, index: u32, write: u64, frame: u64, retired: super::retired::Retired) {
+        if self.same_pos(index, write).is_some() {
+            self.take_out(index);
+            self.retired.retire(index, retired, frame + super::retired::EVERY);
+            let counts = &super::retired::RETIRED;
+            counts[4].fetch_add(1, Ordering::Relaxed);
+            counts[5].fetch_add(u64::from(retired.asked == 0), Ordering::Relaxed);
+            counts[0].store(self.retired.len() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// What the askings about retired slots handed out at `frame` found
+    /// (`super::retired::RetiredWatch::take_due`): the slots written since
+    /// are due from the next frame, as ones whose memory was written under
+    /// them ([`TextureQueue::changed`]). Returns how many.
+    fn retired_found(&mut self, found: Vec<(super::retired::Taken, super::retired::Found)>, frame: u64) -> usize {
+        let written = self.retired.settle(found, frame);
+        for &index in &written {
+            self.changed(index, frame, frame + 1);
+        }
+        let counts = &super::retired::RETIRED;
+        counts[2].fetch_add(written.len() as u64, Ordering::Relaxed);
+        counts[0].store(self.retired.len() as u64, Ordering::Relaxed);
+        written.len()
     }
 
     /// Nothing to upload at slot `index` now: looked at again after 1, 2,
@@ -2934,6 +2974,10 @@ impl HostHeap {
                 }
                 Told::Later(at, most) => textures.later(index, write, at, most),
                 Told::Held(due) => textures.hold(index, write, due),
+                Told::Retire(retired) => {
+                    textures.note_served(index, write, frame);
+                    textures.retire(index, write, frame, retired);
+                }
             }
         }
     }
@@ -3006,6 +3050,54 @@ impl HostHeap {
     /// See [`TextureQueue::hold`].
     pub(crate) fn texture_slot_held(&self, index: u32, write: u64, due: u64) {
         self.queue(super::queue_site::TELL).hold(index, write, due);
+    }
+
+    /// Title slot `index` had its last look again: see [`TextureQueue::retire`].
+    pub(crate) fn texture_slot_retire(&self, index: u32, write: u64, retired: super::retired::Retired) {
+        let frame = crate::frame::current();
+        let mut textures = self.queue(super::queue_site::TELL);
+        textures.note_served(index, write, frame);
+        textures.retire(index, write, frame, retired);
+    }
+
+    /// Asks the write tracking about up to [`super::retired::PER_PASS`]
+    /// slots out of the queue after their last look again, within
+    /// [`super::retired::SPAN`], once a frame: the ones whose memory was
+    /// written since are due from the next frame. The queue's lock is not
+    /// held while asking. Slots tables read lately keep being watched: the
+    /// draws that read them bring them up to date. Returns how many it made
+    /// due.
+    pub(crate) fn texture_slots_retired_written(&self, frame: u64) -> usize {
+        use super::retired::{Found, PER_PASS, RETIRED, SPAN, ask, on};
+        // (None watched, by the count kept under the lock: no lock taken.)
+        if self.sampler || !on() || RETIRED[0].load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        let taken = self.queue(super::queue_site::MADE_DUE).retired.take_due(frame, PER_PASS);
+        if taken.is_empty() {
+            return 0;
+        }
+        let started = std::time::Instant::now();
+        let mut prints = 0;
+        let found: Vec<_> = taken
+            .into_iter()
+            .map(|taken| {
+                let found = if started.elapsed() > SPAN {
+                    Found::Later
+                } else {
+                    match ask(taken.retired, frame, &mut prints) {
+                        Found::Written if self.tabled_lately(taken.index, frame) => {
+                            // Kept as it was: found written again next
+                            // time, and due once tables read it no more.
+                            Found::Same(taken.retired)
+                        }
+                        found => found,
+                    }
+                };
+                (taken, found)
+            })
+            .collect();
+        self.queue(super::queue_site::MADE_DUE).retired_found(found, frame)
     }
 
     /// See [`TextureQueue::room`].
@@ -7148,11 +7240,109 @@ mod tests {
         }
     }
 
+    /// Title memory with a write tracking of its own: each asking numbered,
+    /// and the asking after which the title wrote it, if it did.
+    struct Tracked {
+        asking: u64,
+        written: Option<u64>,
+    }
+
+    impl Tracked {
+        fn ask(&mut self, since: u64) -> crate::descriptor::retired::Asked {
+            self.asking += 1;
+            crate::descriptor::retired::Asked::Seen(self.asking, self.written.is_some_and(|w| w > since))
+        }
+    }
+
     /// The queue of textures picked by index serves the slots looked at
     /// before first, then the newest write and the oldest in turns; a
     /// slot whose memory is not there is looked at again after
     /// 1, 2, 4 frames up to the limit; and what the pass reports about a
     /// slot written again meanwhile is dropped.
+    /// A slot uploaded whole goes through its looks again, all of which find
+    /// it as it was; the last, 576 frames after the upload, takes it out of
+    /// the queue. The title writes its memory at frame 650 with nothing to
+    /// tell of it: the write tracking finds it, and the slot is due again
+    /// (it stayed out of the queue for good, its old upload shown). Nothing
+    /// of its memory is read while it is watched.
+    #[test]
+    fn a_slot_written_after_its_last_look_is_due_again() {
+        use super::super::retired::{EVERY, PER_PASS, Retired, ask_with, retire_with};
+        const AT: (u64, u64) = (0x40_0000, 256 << 10);
+        let mut q = TextureQueue::default();
+        q.written(5, 0, 0, false);
+        let w = q.due(0, 8)[0].1;
+        let mut memory = Tracked { asking: 100, written: None };
+        // The upload, then the looks at 4, 16, 56, 176 frames.
+        let mut frame = 0;
+        for (looks, due) in [4u64, 16, 56, 176, 576].into_iter().enumerate() {
+            q.recheck(5, w, due, AT, 7, looks as u8, 0);
+            assert_eq!(q.due(due, 8), vec![(5, w)], "look {looks} due at frame {due}");
+            frame = due;
+        }
+        // The last look: the asking first, then the fingerprint (as it was).
+        let retired = retire_with(AT.0, AT.1, frame, |_, _, since| memory.ask(since)).expect("not busy");
+        q.retire(5, w, frame, Retired { print: 7, ..retired });
+        assert!(q.due(frame + 10_000, 8).is_empty(), "out of the queue");
+        assert!(q.retired.contains(5));
+        let unread = |_: u64, _: u64| -> u64 { panic!("watched memory is not fingerprinted") };
+        let mut due_at = None;
+        for now in frame + 1..frame + 400 {
+            if now == 650 {
+                // Noted by the next asking.
+                memory.written = Some(memory.asking + 1);
+            }
+            let taken = q.retired.take_due(now, PER_PASS);
+            let mut prints = 0;
+            let found = taken
+                .into_iter()
+                .map(|t| (t, ask_with(t.retired, now, &mut prints, |_, _, since| memory.ask(since), unread)))
+                .collect();
+            if q.retired_found(found, now) > 0 {
+                due_at = Some(now);
+                break;
+            }
+        }
+        let due_at = due_at.expect("the write is found");
+        assert!((650..650 + EVERY).contains(&due_at), "found within {EVERY} frames: {due_at}");
+        assert!(!q.retired.contains(5));
+        let again = q.due(due_at + 1, 8);
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].0, 5);
+        assert!(again[0].1 > w, "as a slot written anew");
+    }
+
+    /// A slot written again after its last look is in the queue again and no
+    /// longer watched; one never written is not made due by the watch.
+    #[test]
+    fn a_retired_slot_written_again_leaves_the_watch() {
+        use super::super::retired::{EVERY, PER_PASS, Retired};
+        let retired = Retired { at: 0x10000, len: 4096, print: 7, asked: 3, printed: 576 };
+        let mut q = TextureQueue::default();
+        q.written(8, 0, 0, false);
+        q.written(9, 0, 0, false);
+        let writes: Vec<(u32, u64)> = q.due(0, 8);
+        for &(index, write) in &writes {
+            q.retire(index, write, 576, retired);
+        }
+        assert_eq!(q.retired.len(), 2);
+        // Written again by the title: queued, not watched.
+        q.written(8, 600, 0, false);
+        assert!(!q.retired.contains(8));
+        assert_eq!(q.due(600, 8).len(), 1);
+        // Only slot 9 is asked about, and found unwritten it stays out.
+        let taken = q.retired.take_due(576 + EVERY, PER_PASS);
+        assert_eq!(taken.iter().map(|t| t.index).collect::<Vec<_>>(), [9]);
+        let found = taken.into_iter().map(|t| (t, super::super::retired::Found::Same(t.retired))).collect();
+        assert_eq!(q.retired_found(found, 576 + EVERY), 0);
+        assert!(q.retired.contains(9));
+        // A retire told for a write the slot no longer holds changes nothing.
+        let stale = writes.iter().find(|&&(index, _)| index == 8).expect("slot 8").1;
+        q.retire(8, stale, 610, retired);
+        assert!(!q.retired.contains(8));
+        assert_eq!(q.due(610, 8).len(), 1);
+    }
+
     #[test]
     fn the_texture_queue_serves_the_newest_writes_first() {
         let mut q = TextureQueue::default();

@@ -11184,6 +11184,16 @@ impl Meter {
                     crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
+                let [watched, asked, written, prints, retired, untracked] =
+                    crate::descriptor::retired::RETIRED.each_ref().map(|c| c.load(Ordering::Relaxed));
+                if retired > 0 {
+                    tracing::info!(
+                        "textures picked by index after their last look, watched for writes: {watched} slots now; since \
+                         the start: {retired} retired ({untracked} of them in memory nothing tracks, fingerprinted every \
+                         400 frames), {asked} askings of the write tracking, {written} found written and due again, \
+                         {prints} fingerprints"
+                    );
+                }
                 // What the queue's room test (`crate::resource::room`) weighs.
                 if let Some([budget, used, blocks, buffers, targets, line, effective, filled]) =
                     crate::resource::room_terms(host().and_then(|h| h.video_memory()))
