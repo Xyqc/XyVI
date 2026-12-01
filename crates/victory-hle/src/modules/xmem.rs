@@ -1576,11 +1576,64 @@ fn alias_runs() -> bool {
     *ON
 }
 
+/// The GPU batch's ranges that continue one another (the destination and the
+/// source of one end at where the next's begin) aliased in one call, through
+/// the runs' joining of [`alias`]: a view per run where there were two a page.
+/// Invalid inputs and ones that fail keep the original one-by-one behavior, so
+/// a failure does not unmap a later destination of the batch (cool_fox #190).
+fn consecutive_ranges(ranges: &[(u64, u64, u64)]) -> bool {
+    let page = PAGE as u64;
+    let valid = |to: u64, from: u64, len: u64| {
+        len != 0
+            && from != 0
+            && to % page == 0
+            && from % page == 0
+            && len % page == 0
+            && !(to < from.saturating_add(len) && from < to.saturating_add(len))
+    };
+    let mut at = 0;
+    while at < ranges.len() {
+        let (to, from, mut len) = ranges[at];
+        let mut count = 1;
+        if valid(to, from, len) {
+            while let Some(&(next_to, next_from, next_len)) = ranges.get(at + count) {
+                let Some(joined) = len.checked_add(next_len) else { break };
+                if to.checked_add(len) != Some(next_to)
+                    || from.checked_add(len) != Some(next_from)
+                    || !valid(to, from, joined)
+                {
+                    break;
+                }
+                len = joined;
+                count += 1;
+            }
+        }
+        if !alias(to, from, len) {
+            if count > 1 {
+                // The joined call failed: one by one, as before, so that the
+                // unchanged rest of the batch still goes through.
+                for &(dst, src, size) in &ranges[at..at + count] {
+                    if !alias(dst, src, size) {
+                        return false;
+                    }
+                }
+            } else {
+                return false;
+            }
+        }
+        at += count;
+    }
+    true
+}
+
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
     lift_thread();
     if side_by_side() <= 1 {
+        if alias_runs() {
+            return consecutive_ranges(ranges);
+        }
         return ranges.iter().all(|&(to, from, len)| alias(to, from, len));
     }
     // By the page: the address, and the one whose page it is to show.
