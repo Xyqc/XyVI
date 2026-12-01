@@ -167,8 +167,10 @@ const DLSS_MODES: [&str; 6] = ["off", "dlaa", "quality", "balanced", "performanc
 /// start, 0xc0000094, a division by zero in the title, 2026-11-28).
 /// 360 (ultra performance) is also the one size DLSS takes where a driver-side DLSS override
 /// at ultra performance answers 640x360 for every mode (an RTX 3060, 2026-11-28).
-const S_SIZES: [(&str, &str); 5] =
-    [("1080", "dlaa"), ("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
+/// No 1080: with its scene at DLAA's 1920x1080 the Series S title stops during the boot
+/// screens (`Mode::on_console`, #707, #710), so DLAA asked on Series S (the DLSS line,
+/// `--dlss dlaa`, a 1080 saved before) is 720's quality (8d520acf, 2026-11-28).
+const S_SIZES: [(&str, &str); 4] = [("720", "quality"), ("626", "balanced"), ("540", "performance"), ("360", "ultraperformance")];
 
 #[derive(clap::Args, Clone, Debug)]
 pub(crate) struct Play {
@@ -1234,9 +1236,21 @@ VICTORY_MENU_S_RES=360
 "), Some(Path::new("x")));
         assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("ultraperformance"));
         assert_eq!(get(&s, "VICTORY_MENU_S_RES").as_deref(), Some("360"));
-        // DLAA is 1080
+        // no DLAA on Series S (its game stops at that scene size, #707, #710; 8d520acf):
+        // 720 at quality, from the DLSS line
         let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=dlaa\r\n"), Some(Path::new("x")));
-        assert_eq!((get(&s, "VICTORY_DLSS_MODE").as_deref(), get(&s, "VICTORY_MENU_S_RES").as_deref()), (Some("dlaa"), Some("1080")));
+        assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("quality"));
+        assert_eq!((get(&s, "VICTORY_MENU_S_RES").as_deref(), get(&s, "VICTORY_MENU_DLSS").as_deref()), (Some("720"), Some("quality")));
+        // a saved 1080 (the old DLAA pairing) is 720's quality as well
+        let (s, _) = settings(&options(), &s_menu("VICTORY_MENU_DLSS=dlaa\r\nVICTORY_MENU_S_RES=1080\r\n"), Some(Path::new("x")));
+        assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("quality"));
+        assert_eq!(get(&s, "VICTORY_MENU_S_RES").as_deref(), Some("720"));
+        // and so is --dlss dlaa asked directly
+        let mut o = options();
+        (o.series_s, o.dlss) = (true, "dlaa".to_owned());
+        let (s, series_s) = settings(&o, &[], Some(Path::new("x")));
+        assert!(series_s);
+        assert_eq!(get(&s, "VICTORY_DLSS_MODE").as_deref(), Some("quality"));
         // without DLSS (off, or no NVIDIA files): the game's 720, never the title's FidelityFX path
         for (more, dir) in [("VICTORY_MENU_DLSS=off\r\nVICTORY_MENU_S_RES=540\r\n", Some(Path::new("x"))), ("VICTORY_MENU_S_RES=540\r\n", None)] {
             let (s, _) = settings(&options(), &s_menu(more), dir);
