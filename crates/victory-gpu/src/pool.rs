@@ -71,10 +71,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
             0
-        } else if pressure || host_low {
+        } else if pressure {
             1
+        } else if crate::residency::limited_host_ram() {
+            // A limited-RAM host keeps a staging block or two, not the spares
+            // count of the card (cool_fox #150).
+            2
         } else {
-            limit
+            STAGING_KEPT.min(limit)
         };
         pool.reclaim(tick, staging_limit, true);
     }

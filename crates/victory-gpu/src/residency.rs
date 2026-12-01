@@ -87,6 +87,11 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
+    // Host RAM in pressure: no brand-new upload block of our own (cool_fox
+    // #150). Reusing free ranges of committed blocks stays open.
+    if pressured() && !bake {
+        return false;
+    }
     has_growth_reserve(sample_commit(now), bake)
 }
 
