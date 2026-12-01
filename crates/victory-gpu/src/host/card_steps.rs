@@ -609,20 +609,10 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
 fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
-    // The two lists are used again by the next submission: some 20,000
-    // entries together, whose every growth and release waits for the
-    // process's address-space lock (the title's page mapping waits for it
-    // too) (cool_fox #186).
-    thread_local! {
-        static KEPT_DOES: std::cell::Cell<Vec<Does>> = const { std::cell::Cell::new(Vec::new()) };
-        static KEPT_STEPS: std::cell::Cell<Vec<(usize, usize)>> = const { std::cell::Cell::new(Vec::new()) };
-    }
-    let mut does = KEPT_DOES.take();
-    does.clear();
+    let mut does = Vec::new();
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
-    let mut steps = KEPT_STEPS.take();
-    steps.clear();
+    let mut steps = Vec::new();
     for list in runs {
         for (i, step) in list.deferred().copies.iter().enumerate() {
             does.push(match step {
@@ -664,8 +654,6 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
             steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
         }
     }
-    KEPT_DOES.with(|kept| kept.set(std::mem::take(&mut does)));
-    KEPT_STEPS.with(|kept| kept.set(std::mem::take(&mut steps)));
     (does, steps)
 }
 
