@@ -269,7 +269,10 @@ void keep(uint3 at : SV_DispatchThreadID) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
-        // Lamps and glints count, but not for everything.
+        // Lamps and glints count, but not for everything. One blazing texel
+        // of the five by five does not make the cell's mean its own (a
+        // character's mosaic of probe tiles, cool_fox #151).
+        c = min(c, float3(30.0, 30.0, 30.0));
         c /= max(1.0, dot(c, LUMA) / 20.0);
         // Not the stand-in's own light, reflected (`once`).
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
@@ -284,7 +287,10 @@ void mean() {
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    // The room's mean is a scale for caps and reflections, not a light of
+    // its own: a room caught against a lamp stays so for a while (cool_fox
+    // #151, the mean of the mosaic's cells).
+    cells[CELLS] = float4(min(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 2.0), 1.0);
 }
 #endif
 
@@ -347,6 +353,10 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    // Air is a little light of its own, not a wall of fog: however bright
+    // the room, the air between the eye and the surfaces is capped (the
+    // fog's blowout, cool_fox #151).
+    cap = min(cap, 0.5);
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
