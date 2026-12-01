@@ -3051,6 +3051,38 @@ const FAST_BACK_MS: u64 = 2_000;
 #[cfg(windows)]
 const PROTECT_MS: u64 = 60_000;
 
+/// Milliseconds to wait before running [`slot_evict`] again after a pass.
+/// Empty passes (when bindless textures block eviction) back off for 15 s so
+/// descriptor-heap scans do not stall every second for zero gain (#2549).
+#[cfg(any(windows, test))]
+fn slot_evict_backoff_ms(evicted: u64, over_budget: bool) -> u64 {
+    if evicted == 0 {
+        15_000
+    } else if over_budget {
+        2_000
+    } else {
+        5_000
+    }
+}
+
+/// Earliest host timestamp (ms) when the next automatic [`slot_evict`] pass
+/// may run (#2549: empty passes back off 15 s, productive passes 2-5 s).
+#[cfg(windows)]
+static NEXT_SLOT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(any(windows, test))]
+fn slot_evict_next_ms(now_ms: u64, evicted: u64, over_budget: bool) -> u64 {
+    now_ms.saturating_add(slot_evict_backoff_ms(evicted, over_budget))
+}
+
+#[cfg(windows)]
+fn slot_evict_schedule_next(now_ms: u64, evicted: u64, over_budget: bool) {
+    NEXT_SLOT_MS.store(
+        slot_evict_next_ms(now_ms, evicted, over_budget),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 /// `VICTORY_SLOT_EVICT=1` (off by default): under pressure, idle host
 /// copies of textures the title fills are let go although title slots a
 /// draw reads through a table show them. Two lines: eviction starts above
@@ -3193,6 +3225,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         return (0, 0);
     }
     static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let over_budget = video.is_some_and(|[budget, used, ..]| used >= budget);
     let need = match settings {
         _ if forced => u64::MAX,
         Some(((high, low, cap), [budget, used, ..])) => {
@@ -3200,7 +3233,6 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             let high = high.min(line_pct);
             // The driver's budget spent or not: over it, the free ranges of
             // the committed blocks are spent either way (see slot_plan_used).
-            let over_budget = used >= budget;
             let low = low.min(high.saturating_sub(5).max(40));
             let used = slot_plan_used(over_budget, used, crate::pool::texture_room());
             let cap = if over_budget { cap.max(768 << 20) } else { cap };
@@ -3233,7 +3265,13 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         said(format!("asked for {} bytes but the idle time ({idle_ms} ms) reaches past the last 2 minutes of frame points", need >> 20));
         return (0, 0);
     };
-    let job = SlotJob { need, evict_idle_ms: idle_ms, frames, frame, cutoff, protect_ms: PROTECT_MS, flush };
+    // (#2549: a pass that let nothing go backs off. #4465: the look-aside and
+    // synchronous paths share the schedule; before, only the synchronous one
+    // set it, so an empty aside look spawned a fresh scan every sweep.)
+    if !forced && now_ms < NEXT_SLOT_MS.load(Relaxed) {
+        return (0, 0);
+    }
+    let job = SlotJob { need, evict_idle_ms: idle_ms, frames, frame, cutoff, protect_ms: PROTECT_MS, flush, over_budget };
     // A flush (F7, F8) says at once what it let go, so it looks here; so
     // does the sweep's own thread (`VICTORY_SWEEP_OFF_THREAD`), already off
     // the submitting thread, which hands its look on to no other.
@@ -3273,13 +3311,19 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         return (0, 0);
     }
     let victims = slot_choose(look, &job);
-    slot_apply(victims, &job, false)
+    let (n, bytes) = slot_apply(victims, &job, false);
+    // (#2549: a pass that let nothing go backs off longer.)
+    if !forced {
+        slot_evict_schedule_next(now_ms, n, over_budget);
+    }
+    (n, bytes)
 }
 
 /// What a [`slot_evict`] pass asks for: the bytes to let go, how long and
 /// for how many frames a copy must have been unused, the frame of the pass
 /// and the frame `evict_idle_ms` before it, how long a texture that came
-/// back is not taken again, and the flush asked for (0: none).
+/// back is not taken again, the flush asked for (0: none), and whether the
+/// card was already over its budget (for backoff scheduling).
 #[cfg(windows)]
 #[derive(Clone, Copy)]
 struct SlotJob {
@@ -3290,6 +3334,7 @@ struct SlotJob {
     cutoff: u64,
     protect_ms: u64,
     flush: u8,
+    over_budget: bool,
 }
 
 /// What [`slot_look`] found: the idle copies (address, last use, bytes) and
@@ -3420,11 +3465,12 @@ fn table_part(all: &std::collections::BTreeSet<usize>, from: usize, most: usize)
     (part, next)
 }
 
-/// Begins [`slot_evict`]'s look on a thread of its own, unless one runs.
+/// Begins [`slot_evict`]'s look on a thread of its own, unless one runs or
+/// a previous look's victims are still waiting for the next sweep.
 #[cfg(windows)]
 fn slot_look_aside(job: SlotJob) {
-    use std::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
-    if SLOT_LOOKING.swap(true, AcqRel) {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+    if SLOT_HAS_READY.load(Acquire) || SLOT_LOOKING.swap(true, AcqRel) {
         return;
     }
     let look = move || {
@@ -3462,6 +3508,10 @@ fn slot_look_aside(job: SlotJob) {
         if !victims.is_empty() {
             *SLOT_READY.lock().unwrap_or_else(|e| e.into_inner()) = Some((job, victims));
             SLOT_HAS_READY.store(true, Release);
+        } else {
+            // (#2549: an empty aside look must back off too, or the next sweep
+            // immediately spawns another scan thread while VRAM is over budget.)
+            slot_evict_schedule_next(crate::host::now_ms(), 0, job.over_budget);
         }
         let n = SLOT_ASIDE[0].load(Relaxed);
         if n.is_power_of_two() || n.is_multiple_of(64) {
@@ -3495,7 +3545,8 @@ pub(crate) fn slot_evict_ready() {
         return;
     };
     let began = std::time::Instant::now();
-    slot_apply(victims, &job, true);
+    let (n, _) = slot_apply(victims, &job, true);
+    slot_evict_schedule_next(crate::host::now_ms(), n, job.over_budget);
     SLOT_ASIDE[5].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
 }
 
@@ -4929,6 +4980,7 @@ mod tests {
             cutoff: 50,
             protect_ms: super::PROTECT_MS,
             flush: 0,
+            over_budget: false,
         };
         let kept = super::SLOT_ASIDE[4].load(Relaxed);
         let gone = super::SLOT_ASIDE[3].load(Relaxed);
@@ -4937,6 +4989,17 @@ mod tests {
         assert_eq!(super::slot_apply(vec![victim], &job, true), (0, 0));
         assert!(super::SLOT_ASIDE[4].load(Relaxed) > kept);
         assert_eq!(super::SLOT_ASIDE[3].load(Relaxed), gone);
+    }
+
+    /// #4465/#2549: an empty pass waits 15 s, a productive one 2 s over the
+    /// card's budget and 5 s under it, saturating at the clock's end.
+    #[test]
+    fn slot_evict_next_ms_schedules_backoff_for_sync_and_aside() {
+        assert_eq!(super::slot_evict_next_ms(10_000, 0, true), 25_000);
+        assert_eq!(super::slot_evict_next_ms(10_000, 0, false), 25_000);
+        assert_eq!(super::slot_evict_next_ms(10_000, 4, true), 12_000);
+        assert_eq!(super::slot_evict_next_ms(10_000, 4, false), 15_000);
+        assert_eq!(super::slot_evict_next_ms(u64::MAX - 100, 0, true), u64::MAX);
     }
 
     /// Between the lines nothing starts; over the high one eviction starts
