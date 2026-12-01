@@ -351,6 +351,17 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
+    // The title's telemetry, sent to its disabled path at the config
+    // (VICTORY_TELEMETRY_OFF, on unless =0).
+    #[cfg(windows)]
+    if execute && victory_loader::telemetry::asked() {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        match unsafe { victory_loader::telemetry::apply(image.base(), size) } {
+            Ok(()) => println!("telemetry: off (IsTelemetryEnabled check patched; VICTORY_TELEMETRY_OFF=0 leaves it)"),
+            Err(why) => println!("telemetry: left as it is ({why})"),
+        }
+    }
     // The frame rate. VICTORY_FRAME_INTERVAL_MS, or else
     // VICTORY_FRAME_INTERVAL_US (the launcher's no-cap default of 1000):
     // our frame clock ticks at that interval (victory-gpu), and the title
