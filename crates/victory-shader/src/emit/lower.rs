@@ -545,6 +545,9 @@ pub(super) const DIVERGENT_MASK_EXCHANGE: Why = "a lane mask exchanged where not
 /// A mask with lanes outside EXEC where it is written, read as a number where the lanes that
 /// run that block are not all of the wave.
 pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
+/// A translation whose dwords (exchange storage, a wave counter) go past the host group's
+/// 32 KiB. Other forms may add fewer; the scratch-free local allocation adds none (#4777).
+pub(super) const LDS_PAST: Why = "LDS past the host's 32 KiB";
 
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
@@ -1433,7 +1436,7 @@ impl<'a> Lower<'a> {
         let mut pairs: Option<u32> = None;
         let mut pair_waves = 0;
         // (and only around the LDS accesses whose order counts)
-        let lds_order = {
+        let mut lds_order = {
             let all = if PAIR_MEETINGS.get() || loop_atomics_on() { lds_order(p, x.st) } else { LdsOrder::default() };
             let looped = if loop_atomics_on() { all.looped } else { HashSet::new() };
             if PAIR_MEETINGS.get() {
@@ -1446,6 +1449,18 @@ impl<'a> Lower<'a> {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
             s.title_lds_dwords = s.lds_dwords;
+            // Independent allocations need no exchange storage. Linear groups of full host
+            // waves retain the guest lane numbering even without a ticket (console_thread).
+            let scratch_free = LOCAL_WAVES.get()
+                && !LOCAL_ANY.get() && !PAIR_MEETINGS.get() && !HALF_MEETS.get()
+                && x.native.wave64 && host_max_wave() == 32
+                && s.lds_dwords == HOST_LDS_DWORDS
+                && cs.threads[1..] == [1, 1] && (32..=1024).contains(&cs.threads[0])
+                && cs.threads[0] % 32 == 0
+                && wave_local(p, x.st).is_ok();
+            if scratch_free {
+                lds_order.unordered = self::lds_order(p, x.st).unordered;
+            }
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -1536,7 +1551,9 @@ impl<'a> Lower<'a> {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                if !scratch_free {
+                                    s.lds_dwords += 2 * group.div_ceil(64);
+                                }
                             }
                         }
                         // `VICTORY_WAVE_WHY=1`: why a program keeps 64-lane waves (one line per reason)
@@ -1550,8 +1567,10 @@ impl<'a> Lower<'a> {
             }
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
+                if !(scratch_free && exchange.is_some()) {
+                    halves = Some(s.lds_dwords);
+                    s.lds_dwords += 1;
+                }
                 if PAIR_MEETINGS.get() && group > 64 && group % 64 == 0 && (split_lds || exchange.is_some()) {
                     // a counter per console wave, then two exchange buffers of four dwords each
                     pairs = Some(s.lds_dwords);
@@ -2454,6 +2473,11 @@ impl<'a> Lower<'a> {
         }
         if self.pairs.is_some() && self.s.lds_dwords > HOST_LDS_DWORDS {
             return Err(unsupported(0, "LDS for the console waves' meetings past the host's 32 KiB"));
+        }
+        // Nor any other dword the translation adds (a wave counter, exchange dwords): a module
+        // declaring more than 32 KiB of group-shared memory does not validate.
+        if self.s.lds_dwords > HOST_LDS_DWORDS {
+            return Err(unsupported(0, LDS_PAST));
         }
         if self.half_meet {
             // The meet slots start at zero, then the wave counter, both before any thread leaves.

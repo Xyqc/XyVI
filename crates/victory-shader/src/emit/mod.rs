@@ -711,7 +711,12 @@ fn emit_strict(
     // body from being a block every lane runs.
     let stuck = match &original {
         Ok((_, wave)) => *wave == Some(64),
-        Err(ShaderError::Unsupported { what, .. }) => lower::needs_every_lane(what),
+        // (a translation past the host's LDS is tried in the other forms too: the
+        // scratch-free local allocation adds no dwords, where exchange storage or a wave
+        // counter did, #4777)
+        Err(ShaderError::Unsupported { what, .. }) => {
+            lower::needs_every_lane(what) || *what == lower::LDS_PAST
+        }
         Err(_) => false,
     };
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave

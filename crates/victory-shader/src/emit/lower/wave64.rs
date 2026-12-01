@@ -88,6 +88,14 @@ pub(crate) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
             Fields::Buffer { data, .. } if name.contains("_atomic_") || name.contains("_store_") => {
                 data.iter().copied().collect()
             }
+            Fields::Ds { addr, data, gds: false, .. } if name.contains("_rtn_") => {
+                // The address is an input even when the atomic also writes that VGPR.
+                let address = of(kind, addr.as_ref().and_then(|a| val(a)));
+                if wild(address) {
+                    return Err(why(address));
+                }
+                data.clone()
+            }
             _ => Vec::new(),
         };
         let kinds: Vec<Wave> = ops.iter().map(|o| of(kind, val(o))).collect();
@@ -176,19 +184,31 @@ pub(crate) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                 if *c == Wave::Base { Wave::Base } else { Wave::Prefix }
             }
             // the reservation: the first lane adds its wave's total to a shared counter
-            (_, [Wave::Total(op)]) if name.contains("_atomic_") => {
+            (_, [Wave::Total(op)]) if name.contains("_atomic_") || name.starts_with("ds_") && name.contains("_rtn_") => {
                 let want = match op {
-                    Op::AddU => "buffer_atomic_add",
-                    Op::MinU => "buffer_atomic_umin",
-                    Op::MaxU => "buffer_atomic_umax",
-                    Op::MinI => "buffer_atomic_smin",
-                    Op::MaxI => "buffer_atomic_smax",
-                    Op::Or => "buffer_atomic_or",
-                    Op::And => "buffer_atomic_and",
-                    Op::Xor => "buffer_atomic_xor",
-                    _ => "",
+                    Op::AddU => ("buffer_atomic_add", "ds_add_rtn_u32"),
+                    Op::MinU => ("buffer_atomic_umin", "ds_min_rtn_u32"),
+                    Op::MaxU => ("buffer_atomic_umax", "ds_max_rtn_u32"),
+                    Op::MinI => ("buffer_atomic_smin", "ds_min_rtn_i32"),
+                    Op::MaxI => ("buffer_atomic_smax", "ds_max_rtn_i32"),
+                    Op::Or => ("buffer_atomic_or", "ds_or_rtn_b32"),
+                    Op::And => ("buffer_atomic_and", "ds_and_rtn_b32"),
+                    Op::Xor => ("buffer_atomic_xor", "ds_xor_rtn_b32"),
+                    _ => ("", ""),
                 };
-                if name != want || !first_mask(firsts, inst.read(Reg::S(EXEC))) {
+                let exec = inst.read(Reg::S(EXEC));
+                if (name != want.0 && name != want.1) || !first_mask(firsts, exec) {
+                    return Err(TOTAL);
+                }
+                // A first-lane compare can also occur negated or in an OR. The LDS
+                // counter must only be updated where a first-lane predicate holds.
+                if name == want.1
+                    && !exec.and_then(|m| st.masks.get(&m)).is_some_and(|&active| {
+                        firsts.iter().filter_map(|v| st.masks.get(v)).any(|&first| {
+                            !st.bools.meet(&[(active, true), (first, false)])
+                        })
+                    })
+                {
                     return Err(TOTAL);
                 }
                 reserved = true;
@@ -200,7 +220,9 @@ pub(crate) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
     };
     let sections: Vec<_> = (0..p.blocks.len()).map(|b| crate::emit::wave::sections(p, b)).collect();
     let order = crate::ir::reverse_postorder(&p.blocks);
-    let pass = |kind: &mut HashMap<Value, Wave>, firsts: &mut HashSet<Value>, check: bool| -> Result<(), (usize, Why)> {
+    // guarded writes over a wave-dependent value: the block and guard they were written under
+    type Stale = HashMap<Value, (usize, crate::structure::Bool)>;
+    let pass = |kind: &mut HashMap<Value, Wave>, firsts: &mut HashSet<Value>, stale: &mut Stale, check: bool| -> Result<(), (usize, Why)> {
         for &b in &order {
             let block = &p.blocks[b];
             for phi in &block.phis {
@@ -247,7 +269,21 @@ pub(crate) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                 if name.starts_with("s_cbranch") {
                     continue; // with the block's exit, below
                 }
-                let (k, reserved) = match step(inst, kind, firsts) {
+                // Values `stale` under this very guard in this block: the lanes that run it
+                // are the ones that wrote them, so they read only the new value.
+                let guard = st.guards[b][i];
+                let fresh: Vec<(Value, Wave)> = match guard {
+                    Some(g) => inst
+                        .reads
+                        .iter()
+                        .filter(|&&(_, v)| stale.get(&v) == Some(&(b, g)))
+                        .filter_map(|&(_, v)| kind.remove(&v).map(|k| (v, k)))
+                        .collect(),
+                    None => Vec::new(),
+                };
+                let stepped = step(inst, kind, firsts);
+                kind.extend(fresh);
+                let (k, reserved) = match stepped {
                     Ok(r) => r,
                     Err(why) if check => return Err((inst.machine.offset, why)),
                     Err(_) => (Wave::Mixed, false),
@@ -255,7 +291,6 @@ pub(crate) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                 if check && has_memory_or_export_side_effect(inst) && !reserved && first_mask(firsts, inst.read(Reg::S(EXEC))) {
                     return Err((inst.machine.offset, EFFECT));
                 }
-                let guarded = st.guards[b][i].is_some();
                 for &(r, w) in &inst.writes {
                     let mut kw = match r {
                         // "some lane is counted" keeps the count's kind; any other SCC is one bit of data
@@ -264,13 +299,17 @@ pub(crate) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                         }
                         _ => k,
                     };
-                    // a guarded write leaves the old value in the lanes outside EXEC
-                    if guarded
+                    // a guarded write leaves the old value in the lanes outside EXEC: the
+                    // value is mixed, but not to a later read under the same guard
+                    if let Some(g) = guard
                         && matches!(r, Reg::V(_))
                         && kw == Wave::Plain
-                        && matches!(of(kind, inst.read(r)), Wave::First | Wave::Total(_) | Wave::Prefix)
+                        && wild(of(kind, inst.read(r)))
                     {
                         kw = Wave::Mixed;
+                        stale.insert(w, (b, g));
+                    } else {
+                        stale.remove(&w);
                     }
                     put(kind, w, kw);
                 }
@@ -294,12 +333,13 @@ pub(crate) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
     };
     let mut kind: HashMap<Value, Wave> = HashMap::new();
     let mut firsts: HashSet<Value> = HashSet::new();
+    let mut stale: Stale = HashMap::new();
     // to a fixpoint (values carried around loops), then once more to say what is wrong
     let mut settled = false;
     for _ in 0..16 {
-        let before = (kind.clone(), firsts.len());
-        pass(&mut kind, &mut firsts, false)?;
-        if (&before.0, before.1) == (&kind, firsts.len()) {
+        let before = (kind.clone(), firsts.len(), stale.clone());
+        pass(&mut kind, &mut firsts, &mut stale, false)?;
+        if (&before.0, before.1, &before.2) == (&kind, firsts.len(), &stale) {
             settled = true;
             break;
         }
@@ -307,7 +347,7 @@ pub(crate) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
     if !settled {
         return Err((0, MIXED));
     }
-    pass(&mut kind, &mut firsts, true)
+    pass(&mut kind, &mut firsts, &mut stale, true)
 }
 
 /// The mode of a group barrier the translation adds (host waves meeting):

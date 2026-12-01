@@ -2231,3 +2231,6 @@ fn nv05d1_whole_wave_readlane_refusal() {
 
     assert_eq!(refused, 7);
 }
+
+#[path = "wave64_local_lds_tests.rs"]
+mod local_lds;
