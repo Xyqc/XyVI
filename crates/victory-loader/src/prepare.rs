@@ -1,6 +1,8 @@
 //! Turns a title's image into something the Windows loader maps but does
 //! not run. Pure byte manipulation, so it is testable on any host.
 
+use std::borrow::Cow;
+
 use victory_pe::layout::{self, dir, dll_flags, file_flags};
 use victory_pe::{ImageInfo, PeError};
 
@@ -90,8 +92,18 @@ impl PreparedImage {
 ///   its base relocation is made a no-op so the 0 survives a rebase;
 /// * `FORCE_INTEGRITY` cleared, checksum zeroed: the copy is unsigned.
 pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
-    let info = ImageInfo::parse(original)?;
-    let mut bytes = original.to_vec();
+    prepare_image(Cow::Borrowed(original))
+}
+
+/// Prepares an image using the allocation that already holds its file bytes.
+pub fn prepare_owned(original: Vec<u8>) -> Result<PreparedImage, PrepareError> {
+    prepare_image(Cow::Owned(original))
+}
+
+fn prepare_image(original: Cow<'_, [u8]>) -> Result<PreparedImage, PrepareError> {
+    let info = ImageInfo::parse(&original)?;
+    let original_hash = blake3::hash(&original);
+    let mut bytes = original.into_owned();
 
     let fh = layout::file_header_offset(&bytes).ok_or(PrepareError::Patch("no file header"))?;
     let opt =
@@ -162,7 +174,7 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     Ok(PreparedImage {
         info,
         bytes,
-        original_hash: blake3::hash(original),
+        original_hash,
         patched: None,
     })
 }
@@ -260,6 +272,17 @@ mod tests {
         // Nothing else moved: same sections, same size.
         assert_eq!(patched.sections.len(), prepared.info.sections.len());
         assert_eq!(prepared.bytes.len(), original.len());
+    }
+
+    #[test]
+    fn owned_image_reuses_the_read_buffer_and_keeps_its_original_hash() {
+        let original = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let allocation = original.as_ptr();
+        let borrowed = prepare(&original).unwrap();
+        let owned = prepare_owned(original).unwrap();
+        assert_eq!(owned.bytes.as_ptr(), allocation);
+        assert_eq!(owned.original_hash, borrowed.original_hash);
+        assert_eq!(owned.bytes, borrowed.bytes);
     }
 
     #[test]
