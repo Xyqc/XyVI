@@ -1,22 +1,21 @@
 # XyVI
 
-> VIctory on NVIDIA, carried on for a 6 GB RTX 3060 laptop. XyVI is a build
-> line of [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA),
-> which is itself a fork of [VIctory](https://github.com/Marvisak/VIctory)
-> standing on [foxhound](https://github.com/readmet3xt-lab/foxhound): a
-> compatibility layer that runs an Xbox Series title natively on Windows from
-> files **you** supply, tuned for NVIDIA RTX cards.
+> A compatibility layer for a 6 GB RTX 3060 laptop, carried on from an
+> upstream NVIDIA-focused build line and standing on
+> [foxhound](https://github.com/readmet3xt-lab/foxhound): it runs an Xbox
+> Series title natively on Windows from files **you** supply, tuned for
+> NVIDIA RTX cards.
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
-> wrong. Paste `%LOCALAPPDATA%` into the address bar of File Explorer for the
-> default paths below. With `VICTORY_HOME` set, look for `logs` there.
-> `victory.exe config` shows the active `data_dir` for crash logs.
+> wrong. Use the launcher's **Logs** menu to open the folder; if you set a
+> custom home directory, look for `logs` there. The launcher's `config`
+> command shows the active data directory for crash logs.
 >
-> 1. **The play log**, in `%LOCALAPPDATA%\victory\logs\`: the newest
->    `victory-nvidia-<date>-<time>.log` (from the script launcher).
-> 2. **The crash log**: `%LOCALAPPDATA%\victory\data\7952987A\crashes.log`, and,
->    if there is one from that run, the newest
->    `victory-<date>-<time>-<number>.crash.log` beside it.
+> 1. **The play log**: the newest `*-nvidia-<date>-<time>.log` in the logs
+>    folder (from the script launcher).
+> 2. **The crash log**: `data\7952987A\crashes.log` in the same home, and, if
+>    there is one from that run, the newest `*-<date>-<time>-<number>.crash.log`
+>    beside it.
 >
 > Also say which GPU, Windows version (10 or 11) and release you used.
 >
@@ -41,11 +40,10 @@ an **i7-13700H** (6P+8E) and **32 GB DDR4**, Windows 11. The numbers live in
   the result code and how long they took — so "COULDN'T SAVE" can always be
   traced to the exact call. The save quota answers the title's own manifest
   (2048 MB) instead of a smaller hard-coded one, and a title's suspend
-  routines get `VICTORY_SUSPEND_SECS` (default 30 s, was a hard 1 s) to
-  finish, close-time save included. The commit itself stays atomic as the
-  base made it: each update writes a complete new version and one directory
-  rename commits it, so a crash leaves the old version or the new one, never
-  a mix.
+  routines get a configurable 30 s (was a hard 1 s) to finish, close-time
+  save included. The commit itself stays atomic as the base made it: each
+  update writes a complete new version and one directory rename commits it,
+  so a crash leaves the old version or the new one, never a mix.
 - **Hands-free capture daemons** (`scripts\shot-daemon.ps1`,
   `scripts\clip-daemon.ps1`): rolling screenshots and short clips while a run
   plays, for comparing settings between runs.
@@ -56,11 +54,10 @@ an **i7-13700H** (6P+8E) and **32 GB DDR4**, Windows 11. The numbers live in
 
 **The easy way: a release of the base fork**
 
-XyVI does not ship its own releases. Download `victory.exe` from the
-[base fork's latest release](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest),
-put it next to `game_scarlett_master.exe` in your own dump of the title's
-Xbox Series build, and double-click it. The base fork's README covers every
-detail of that path.
+XyVI does not ship its own releases. Download the base fork's latest release,
+put its executable next to `game_scarlett_master.exe` in your own dump of the
+title's Xbox Series build, and double-click it. The base fork's README covers
+every detail of that path.
 
 **Building this tree instead**
 
@@ -71,7 +68,7 @@ with "Desktop development with C++", then in PowerShell:
 ```powershell
 git clone https://github.com/Xyqc/XyVI
 cd XyVI
-copy victory.example.toml victory.toml      # then set game_dir to your dump's folder, outside this one
+Copy-Item *.example.toml config.toml          # then set game_dir to your dump's folder, outside this one
 .\Get-NVIDIA-DLSS.cmd                        # once: NVIDIA's DLSS files, about 70 MB (optional; DLSS off skips it)
 .\scripts\play-rtx3060-13700h.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -Dlss off -Preset fps
 ```
@@ -121,23 +118,17 @@ frame rates).
 
 A tree of other people's work with a little on top; the history is kept.
 
-- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**:
-  the base XyVI builds on, and through it:
-- **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by readmet3xt-lab,
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
-  contributors: the loader, the runtime services, the Direct3D 12 back end
-  and the shader recompiler,
-- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**,
-  **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**,
-  **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)**,
-  **[DexNom/VIctory](https://github.com/DexNom/VIctory)**,
-  **[Belobog/VIctory-Belobug-AMD](https://github.com/Belobog/VIctory-Belobug-AMD)**
-  and the others their READMEs name.
+- The upstream NVIDIA-focused compatibility layer and its contributors: the
+  loader, the runtime services, the Direct3D 12 back end and the shader
+  recompiler.
+- **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by readmet3xt-lab.
+- **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)** and the other
+  forks whose READMEs name them.
 - NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run
   time from a folder you supply and are not part of this repository.
 
 ## License
 
-GPL-3.0-or-later, as VIctory and foxhound. See [LICENSE](LICENSE); the one
-file that is not covered is named in
+GPL-3.0-or-later, as the upstream layer and foxhound. See [LICENSE](LICENSE);
+the one file that is not covered is named in
 [docs/asset-policy.md](docs/asset-policy.md).
