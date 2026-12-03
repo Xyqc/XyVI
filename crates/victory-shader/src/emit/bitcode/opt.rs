@@ -82,10 +82,24 @@ pub const BARRIERS: u32 = 256;
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// The passes that run when nothing says which: every one but [`WIDE`],
-/// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=511` asks
-/// for it).
-pub const DEFAULT: u32 = ALL & !WIDE;
+/// The passes that run when nothing says which: every one, [`WIDE`] too
+/// (2026-12-02, an RTX 2080 Ti's replayed frame: -0.25 ms; `447` leaves it out).
+pub const DEFAULT: u32 = ALL;
+
+/// `VICTORY_LICM_CBUF`: which loop-invariant reads leave loops from blocks that run
+/// conditionally ([`Module::can_hoist`]): 1 (the default) constant buffer rows at constant
+/// indices, 2 also descriptor handles, 0 neither. On an RTX 2080 Ti (boat scene, 2026-12-02)
+/// 1 took 2.8 ms of the card's frame: the lighting gathers' ray march read 125 rows each step.
+/// Keyed by the shader cache.
+fn licm_cbuf() -> u32 {
+    static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        std::env::var("VICTORY_LICM_CBUF")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1)
+    })
+}
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -2291,7 +2305,20 @@ impl Module {
                 }
                 let name = self.funcs[*f as usize].name.as_str();
                 let name = name.strip_prefix("dx.op.").unwrap_or(name);
-                Self::is_speculatable_pure_call(name)
+                if Self::is_speculatable_pure_call(name) {
+                    return true;
+                }
+                // `VICTORY_LICM_CBUF` (1 by default): a constant buffer row at a constant index
+                // reads the same in every lane and cannot fault (the translation's rows lie
+                // inside the buffer it binds), so it may leave a loop from a block that runs
+                // conditionally. At 2, a descriptor handle too: making one reads nothing until
+                // it is used (the use stays where it was).
+                (licm_cbuf() >= 1
+                    && name.starts_with("cbufferLoadLegacy")
+                    && matches!(&self.insts[i as usize].op, Op::Call(_, args)
+                        if args.get(2).is_some_and(|&ix| self.int_k(ix).is_some())))
+                    || (licm_cbuf() >= 2
+                        && matches!(name, "createHandleFromHeap" | "createHandleFromBinding" | "annotateHandle"))
             }
             // A volatile load reads memory other lanes or groups write: never moved.
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::Phi(_) | Op::VolatileLoad(_) => false,
@@ -5032,6 +5059,67 @@ mod tests {
                 "36-hop dynamic load/store/atomic must preserve all 3 live p0 stores"
             );
         }
+    }
+
+    #[test]
+    fn licm_moves_a_constant_row_out_of_a_loop_from_a_conditional_block() {
+        // `VICTORY_LICM_CBUF` at its default (1): a constant buffer row at a constant index,
+        // its handle made before the loop, leaves the loop although the block it is in runs
+        // only for some rounds; a row at an index the loop computes stays.
+        let inst_id = |v: V| match v {
+            V::Inst(i) => i,
+            _ => panic!("expected V::Inst, got {v:?}"),
+        };
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let hty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let heap = m.function("dx.op.createHandleFromHeap", hty, Some(Attr::ReadNone), false);
+        let cb = m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
+        let writes = m.function("dx.op.bufferStore.i32", fty, Some(Attr::NoUnwind), false);
+        let (k0, k1, k3, k4, k59, k218) = (
+            m.i32(0),
+            m.i32(1),
+            m.i32(3),
+            m.i32(4),
+            m.i32(59),
+            m.i32(218),
+        );
+        let no = m.bool(false);
+        let entry = m.new_block();
+        let cond_val = m.bin(entry, Bin::Add, k1, k0);
+        let handle = m.call(entry, heap, vec![k218, k0, no, no]);
+        let (head, guarded, latch, exit) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        m.terminate(entry, Term::Br(head));
+        let idx = m.phi(head, i32t);
+        let has = m.cmp(head, pred::NE, cond_val, k0);
+        m.terminate(head, Term::CondBr(has, guarded, latch));
+        let row = m.call(guarded, cb, vec![k59, handle, k3]);
+        let moving = m.call(guarded, cb, vec![k59, handle, idx]);
+        let sum = m.bin(guarded, Bin::Add, row, moving);
+        m.call(guarded, writes, vec![idx, sum]);
+        m.terminate(guarded, Term::Br(latch));
+        let next = m.bin(latch, Bin::Add, idx, k1);
+        let more = m.cmp(latch, pred::IULT, next, k4);
+        m.terminate(latch, Term::CondBr(more, head, exit));
+        m.set_phi(idx, vec![(k0, entry), (next, latch)]);
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(LICM);
+        assert!(licm_cbuf() >= 1, "the default moves constant rows");
+        assert!(
+            !m.blocks[guarded].body.contains(&inst_id(row)),
+            "the constant row leaves the loop"
+        );
+        assert!(
+            m.blocks[guarded].body.contains(&inst_id(moving)),
+            "a row at the loop's index stays"
+        );
     }
 
     #[test]
