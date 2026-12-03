@@ -155,6 +155,239 @@
         }
     }
 
+    fn meshlet_program(threads: u32, words: &[u32]) -> NativeProgram {
+        meshlet_program_lds(threads, words, 512)
+    }
+
+    fn meshlet_program_lds(threads: u32, words: &[u32], lds_bytes: u32) -> NativeProgram {
+        let code: Vec<u8> = words.iter().copied().flat_map(u32::to_le_bytes).collect();
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 16,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (lds_bytes / 512) << 15 | 2 << 1,
+                threads: [threads, 1, 1],
+            }),
+            code,
+        }
+    }
+
+    /// Sixteen console waves. A divergent LDS read and write is not ordered by
+    /// an exchange inside one wave until the branch around it is wave-wide, so
+    /// the program is refused by name first. Widened, the halves meet per wave.
+    #[test]
+    fn meshlet_divergent_lds_meets_per_wave() {
+        let words = [
+            0x7E02_0281, // v_mov_b32 v1, 1
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0004, // s_cbranch_execz past the LDS pair
+            0x36 << 26 | 0x0D << 18, // ds_write_b32
+            1 << 8 | 1,
+            0x36 << 26 | 0x36 << 18, // ds_read_b32
+            2 << 24 | 1,
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+            S_ENDPGM,
+        ];
+        let native = meshlet_program(1024, &words);
+        let p = ir::build(&native.code, true, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let err = super::meshlet_exchange(&p, &st).unwrap_err();
+        assert_eq!(err, super::MESHLET_LDS_REGION);
+        let branches = super::meshlet_lds_branches(&p, &st).expect("the exec branch is wave-wide");
+        assert_eq!(branches.len(), 1);
+        let wide: std::collections::HashSet<usize> = branches.into_iter().collect();
+        let st = structure::structure_wide(&p, &wide).unwrap();
+        super::meshlet_exchange(&p, &st).expect("both halves now run the LDS pair");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let lds_blocks: Vec<usize> = p
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                b.insts.iter().any(|i| i.name() == "ds_write_b32" || i.name() == "ds_read_b32")
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let was = super::TEST_HOST_WAVE.replace(Some(32));
+        let lowered = super::with_wave_exchange(|| {
+            lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+            })
+        });
+        super::TEST_HOST_WAVE.set(was);
+        let lowered = lowered.expect("wave 32 with a per-wave meet");
+        assert_eq!(lowered.wave_size, Some(32));
+        assert!(lowered.half_meets >= 1, "the two halves did not meet");
+        for b in &lds_blocks {
+            assert!(
+                !lowered.group_sync_blocks.contains(b),
+                "a group barrier landed inside the divergent LDS block {b}"
+            );
+        }
+    }
+
+    /// An `s_barrier` inside a lane branch does not arrive for every thread.
+    #[test]
+    fn meshlet_divergent_barrier_is_refused() {
+        let words = [
+            0x7E02_0281, // v_mov_b32 v1, 1
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0001, // s_cbranch_execz past the barrier
+            0xBF8A_0000, // s_barrier
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+            S_ENDPGM,
+        ];
+        let native = meshlet_program(1024, &words);
+        let p = ir::build(&native.code, true, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let err = super::meshlet_exchange(&p, &st).unwrap_err();
+        assert_eq!(err, super::MESHLET_BARRIER);
+    }
+
+    /// A straight-line group barrier and an in-wave count lower to wave 32.
+    /// The halves exchange on their own; the face-shader meet counter stays at zero.
+    #[test]
+    fn meshlet_exchange_lowers_a_group_barrier() {
+        let words = [
+            0xD765_0001,
+            0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+            0x36 << 26 | 0x0D << 18, // ds_write_b32
+            1 << 8 | 1,
+            0xBF8A_0000, // s_barrier
+            S_ENDPGM,
+        ];
+        let native = meshlet_program(1024, &words);
+        let p = ir::build(&native.code, true, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        super::meshlet_exchange(&p, &st).expect("straight-line LDS is in every lane");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let was = super::TEST_HOST_WAVE.replace(Some(32));
+        let lowered = super::with_wave_exchange(|| {
+            lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+            })
+        });
+        super::TEST_HOST_WAVE.set(was);
+        let lowered = lowered.expect("wave 32 by an in-wave exchange");
+        assert_eq!(lowered.wave_size, Some(32));
+        assert_eq!(lowered.half_meets, 0, "a face-shader meet was counted");
+        assert!(lowered.group_barriers >= 1, "the console barrier was dropped");
+    }
+
+    /// The real meshlet group already fills the host's 32 KiB, so the exchange
+    /// moves to the scratch buffer. Opening the branch still emits wave 32,
+    /// and the meet stays inside the wave.
+    #[test]
+    fn meshlet_exchange_when_group_memory_is_full() {
+        let words = [
+            0xD765_0001,
+            0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0004, // s_cbranch_execz past the first-lane read and its store
+            0x7E0A_0501, // v_readfirstlane_b32 s5, v1
+            0x7E04_0205, // v_mov_b32 v2, s5
+            0x36 << 26 | 0x0D << 18, // ds_write_b32
+            1 << 8 | 2,
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+            S_ENDPGM,
+        ];
+        let native = meshlet_program_lds(1024, &words, 32768);
+        let p = ir::build(&native.code, true, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let was = super::TEST_HOST_WAVE.replace(Some(32));
+        let plain = super::with_wave_exchange(|| {
+            lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+            })
+        });
+        super::TEST_HOST_WAVE.set(was);
+        let Err(err) = plain else {
+            panic!("one half does not run the exchange");
+        };
+        let crate::ShaderError::Unsupported { what, .. } = &err else {
+            panic!("unexpected {err}");
+        };
+        assert!(
+            *what == super::MESHLET_HALF || what.ends_with("where not every lane runs"),
+            "unexpected refusal: {what}"
+        );
+        assert_ne!(*what, "more half-meets than the group memory holds");
+        let needs = super::take_needs();
+        let branches = super::branches_around(&st, &needs).expect("the exec branch is wave-wide");
+        let wide: std::collections::HashSet<usize> = branches.into_iter().collect();
+        let st = structure::structure_wide(&p, &wide).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let exchange = p
+            .blocks
+            .iter()
+            .position(|b| b.insts.iter().any(|i| i.name() == "v_readfirstlane_b32"))
+            .expect("the first-lane read");
+        let was = super::TEST_HOST_WAVE.replace(Some(32));
+        let lowered = super::with_wave_exchange(|| {
+            lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+            })
+        });
+        super::TEST_HOST_WAVE.set(was);
+        let lowered = lowered.expect("wave 32 with the scratch buffer");
+        assert_eq!(lowered.wave_size, Some(32));
+        assert!(lowered.half_meets >= 1, "the two halves did not meet");
+        assert!(
+            !lowered.group_sync_blocks.contains(&exchange),
+            "a group barrier landed inside the exchange block {exchange}"
+        );
+    }
+
     #[test]
     fn whole_wave_sections_reject_side_effects() {
         let save = 0xBE86_3DC1; // s_or_saveexec_b32 s6, -1

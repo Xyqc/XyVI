@@ -130,8 +130,9 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_SAMPLED, SLOT_STRIDES,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MESHLET, SLOT_MEMORY, SLOT_SAMPLED, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
+    meshlet_scratch_bytes,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -703,6 +704,20 @@ fn emit_strict(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    // CS_CollectTriangles_Meshlets (6b82bc7d22016cb5 and its sibling): 1024
+    // threads, sixteen console waves, the whole 32 KiB of shared memory. The
+    // wave counter and exchange pairs go to a buffer instead, and exchanges
+    // stay inside each console wave. This does not call `widen` and does not
+    // use the face shader's half-meet flag.
+    let meshlets = meshlet_exchange_on()
+        && MESHLETS.contains(&c.digest)
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 1024);
+    if meshlets {
+        return meshlet_emit(c, native, p, st, io, res);
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
@@ -1157,6 +1172,130 @@ fn loops_wave(native: &NativeProgram) -> bool {
         Some("0") => false,
         Some("2") => true,
         _ => native.wave64 && lower::host_max_wave() == 32,
+    }
+}
+
+/// `VICTORY_MESHLET_EXCHANGE=1`: the two meshlet triangle collectors run in
+/// host waves of 32 with their exchange pairs in a scratch buffer. Off by
+/// default: until the path has a measured run, the collectors are dropped as
+/// before. See [`meshlet_emit`].
+fn meshlet_exchange_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESHLET_EXCHANGE").is_some_and(|v| v == "1"))
+}
+
+/// `CS_CollectTriangles_Meshlets`. Container bytes 4..20.
+const MESHLETS: [[u8; 16]; 2] = [
+    [0xb8, 0x5d, 0x78, 0xdd, 0x26, 0xe6, 0x96, 0x3e, 0x95, 0xfa, 0x09, 0xcd, 0xf5, 0x59, 0x6d, 0xb6],
+    // (the sibling collector: same 1024-thread meshlet shape, different build)
+    [0xf4, 0xb4, 0xb3, 0xfb, 0x31, 0xf3, 0x34, 0x55, 0xb3, 0x39, 0x1c, 0x37, 0x74, 0x10, 0x84, 0x8b],
+];
+
+/// Wave 32 for meshlets when every cross-lane value can be exchanged inside
+/// its console wave. A shared-memory read and write that not every lane runs
+/// is taken by the whole wave, then the two halves meet. Anything that would
+/// wait for another wave, or for a half that does not run the block, is a
+/// named refusal. The program never comes out still asking for wave 64.
+fn meshlet_emit(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    // A branch taken by the whole wave changes which later branches are
+    // per-lane. Repeat until every read-and-write region is covered, or a
+    // pass adds nothing: that one is refused below, not forced.
+    let mut wide = std::collections::HashSet::new();
+    let mut widened: Option<structure::Structured> = None;
+    loop {
+        let at = widened.as_ref().unwrap_or(st);
+        let branches = lower::meshlet_lds_branches(p, at)
+            .map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
+        if branches.iter().all(|b| wide.contains(b)) {
+            break;
+        }
+        wide.extend(branches);
+        widened = Some(structure::structure_wide(p, &wide)?);
+    }
+    // An exchange that one half does not run names its block. The per-lane
+    // branch around it is taken by the whole wave, then the two halves meet.
+    // A pass that adds no branch, or a branch with no wave-wide meaning, keeps
+    // the named refusal. The other waves of the group do not wait.
+    loop {
+        lower::take_needs();
+        let outcome = if let Some(st) = &widened {
+            let io = io::raise(p, native)?;
+            let res = resource::track(p, &native.layout, native.stage, Some(st))?;
+            meshlet_lower(c, native, p, st, &io, &res)
+        } else {
+            meshlet_lower(c, native, p, st, io, res)
+        };
+        match outcome {
+            Ok(shader) => {
+                let _ = lower::take_needs();
+                return Ok(shader);
+            }
+            Err(ShaderError::Unsupported { what, .. })
+                if what == lower::MESHLET_HALF || lower::needs_every_lane(what) =>
+            {
+                let needs = lower::take_needs();
+                let at = widened.as_ref().unwrap_or(st);
+                let Some(branches) = lower::branches_around(at, &needs) else {
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: lower::MESHLET_WAVE,
+                    });
+                };
+                if branches.iter().all(|b| wide.contains(b)) {
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: lower::MESHLET_HALF,
+                    });
+                }
+                wide.extend(branches);
+                widened = Some(structure::structure_wide(p, &wide)?);
+            }
+            Err(e) => {
+                let _ = lower::take_needs();
+                return Err(e);
+            }
+        }
+    }
+}
+
+fn meshlet_lower(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    let crate::native::StageIo::Cs(_) = native.io else {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "a meshlet program that is not a compute shader",
+        });
+    };
+    if let Err(what) = lower::meshlet_exchange(p, st) {
+        return Err(ShaderError::Unsupported { offset: 0, what });
+    }
+    let again = lower::with_wave_exchange(|| emit_program(c, native, p, st, io, res));
+    match again {
+        Ok((shader, wave)) if wave != Some(64) => Ok(shader),
+        Ok(_) => Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "meshlet exchanges did not reach wave 32",
+        }),
+        Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what) => {
+            Err(ShaderError::Unsupported {
+                offset: 0,
+                what: lower::MESHLET_HALF,
+            })
+        }
+        Err(e) => Err(e),
     }
 }
 

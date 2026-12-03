@@ -367,6 +367,16 @@ struct Lower<'a> {
     /// loop a lane can be cut out of): the barrier there keeps its fences
     /// and does not wait for the group ([`super::group_sync`]).
     fence_only: HashSet<usize>,
+    /// Cross-half UAV write-then-read ordering on 32-lane hosts ([`uav_order_on`]): convergent
+    /// `(block, inst)` sites that need a group+UAV barrier (`dx.op.barrier` mode `1 | 2`) before
+    /// the instruction.
+    uav_before_inst: HashSet<(usize, usize)>,
+    /// The same: convergent IR blocks that need a group+UAV barrier before exiting into a
+    /// divergent load.
+    uav_before_exit: Vec<bool>,
+    /// The same: non-convergent `(block, inst)` sites that get a UAV fence only
+    /// (`dx.op.barrier(2)`, never a group wait, which could hang).
+    uav_fence_before_inst: HashSet<(usize, usize)>,
     /// A group barrier before every LDS access (a console wave run as two host waves).
     split_lds: bool,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
@@ -451,6 +461,15 @@ struct Lower<'a> {
     abort: Option<usize>,
     /// This shader meets the two halves of each console wave on their own.
     half_meet: bool,
+    /// Meshlets: the same per-wave meet, for an exchange of the two halves only.
+    /// Shader LDS is not ordered this way, and the face-shader counters stay put.
+    wave_exchange: bool,
+    /// The exchange, the meet and the wave counter live in [`SLOT_MESHLET`]:
+    /// the group's shared memory is already full.
+    exchange_uav: bool,
+    /// Byte offset of this group's scratch, and the raw-buffer handle.
+    scratch_base: Option<V>,
+    scratch_uav: Option<V>,
     /// First LDS dword of the per-wave meet table, and how many sites fit.
     meet_base: u32,
     meet_cap: u32,
@@ -570,6 +589,432 @@ fn all_lane_blocks_of(st: &Structured, group: bool) -> Option<Vec<bool>> {
         }
     }
     Some(all)
+}
+
+/// Cross-half UAV write-then-read ordering plan for a console wave64 compute program
+/// (`group > 32`) that may run as two 32-lane host waves.
+#[derive(Default)]
+struct UavOrder {
+    /// Whether any UAV load is reachable after a UAV store/atomic (or a UAV atomic after a plain
+    /// UAV store) without an intervening convergent `s_barrier`.
+    needed: bool,
+    /// Convergent `(block, inst)` sites that need a group+UAV barrier (`dx.op.barrier` mode
+    /// `1 | 2`) before the instruction.
+    before_inst: HashSet<(usize, usize)>,
+    /// Convergent IR blocks that need a group+UAV barrier (`dx.op.barrier` mode `1 | 2`) before
+    /// exiting into a non-convergent successor that can reach a UAV load or atomic.
+    before_exit: Vec<bool>,
+    /// Non-convergent `(block, inst)` sites reachable from a UAV write without passing through a
+    /// convergent block: emit a UAV fence only (`dx.op.barrier` mode `2`), never a group sync.
+    fence_before_inst: HashSet<(usize, usize)>,
+}
+
+fn used_kind_of<'a>(
+    native: &'a crate::native::NativeProgram,
+    scalar: &HashMap<crate::resource::Site, crate::resource::Address>,
+    src: &crate::resource::Source,
+) -> Option<&'a crate::native::UsedResource> {
+    use crate::native::RootType;
+    use crate::resource::Source;
+    if let Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } =
+        src
+    {
+        return used_kind_of(native, scalar, args.first()?);
+    }
+    if let Source::LanePhi { args, .. } = src {
+        return args.iter().flatten().find_map(|a| used_kind_of(native, scalar, a));
+    }
+    if let Source::Built { address, .. } = src {
+        let rp = native.layout.get(address.param)?;
+        return native
+            .used
+            .iter()
+            .find(|u| u.root == RootType::Descriptor && u.user_data == rp.user_data);
+    }
+    let (Source::Loaded { load, first } | Source::Fetched { load, first }) = src else {
+        return None;
+    };
+    let a = scalar.get(load)?;
+    let rp = native.layout.get(a.param)?;
+    if rp.root != RootType::Table {
+        return None;
+    }
+    let dword = (a.offset / 4) + u32::from(*first);
+    native
+        .used
+        .iter()
+        .filter(|u| {
+            u.root == RootType::Table
+                && u.user_data == rp.user_data
+                && u.table_offset_dwords <= dword
+        })
+        .max_by_key(|u| u.table_offset_dwords)
+}
+
+/// Computes minimal cross-half UAV write-then-read barrier sites for `p`.
+///
+/// `conv[b]` is true when every thread of the thread group is guaranteed to reach IR block `b`,
+/// so a group+UAV barrier (`dx.op.barrier(1 | 2)`) there cannot deadlock.
+fn uav_order(
+    p: &Program,
+    st: &Structured,
+    native: &crate::native::NativeProgram,
+    res: &crate::resource::Resources,
+    conv: &[bool],
+    fence_only: &HashSet<usize>,
+) -> UavOrder {
+    use crate::native::{ResourceType, RootType};
+    use crate::resource::{CODE, MEMORY, Role, Site};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Op {
+        Read,
+        Write,
+        Atomic,
+        Sync,
+    }
+
+    let n = st.exits.len().min(p.blocks.len());
+    if n == 0 {
+        return UavOrder::default();
+    }
+    let scalar: HashMap<Site, crate::resource::Address> = res.scalar.iter().copied().collect();
+    let descriptors: HashMap<(Site, bool), &crate::resource::Source> = res
+        .descriptors
+        .iter()
+        .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
+        .collect();
+
+    let is_uav_descriptor = |site: Site| -> bool {
+        descriptors
+            .get(&(site, false))
+            .copied()
+            .and_then(|src| used_kind_of(native, &scalar, src))
+            .is_some_and(|u| u.kind == ResourceType::Uav)
+    };
+
+    let mut ops: Vec<Vec<(usize, Op)>> = vec![Vec::new(); n];
+    let mut has_write = false;
+    let mut has_atomic = false;
+    let mut has_read = false;
+
+    for (b, blk) in p.blocks.iter().enumerate().take(n) {
+        for (i, inst) in blk.insts.iter().enumerate() {
+            let name = inst.name();
+            let op = match &inst.fields {
+                Fields::Sopp { .. } if name == "s_barrier" && !fence_only.contains(&b) => {
+                    Some(Op::Sync)
+                }
+                Fields::Buffer { lds: false, .. } => {
+                    if name.contains("store") {
+                        Some(Op::Write)
+                    } else if name.contains("atomic") {
+                        Some(Op::Atomic)
+                    } else if (name.starts_with("buffer_load_")
+                        || name.starts_with("tbuffer_load_"))
+                        && is_uav_descriptor((b, i))
+                    {
+                        Some(Op::Read)
+                    } else {
+                        None
+                    }
+                }
+                Fields::Image { .. } => {
+                    if name.starts_with("image_store") {
+                        Some(Op::Write)
+                    } else if name.starts_with("image_atomic_") {
+                        Some(Op::Atomic)
+                    } else if name.starts_with("image_load") && is_uav_descriptor((b, i)) {
+                        Some(Op::Read)
+                    } else {
+                        None
+                    }
+                }
+                Fields::Flat { lds: false, .. } if name.starts_with("global_") => {
+                    if name.starts_with("global_load_") {
+                        let is_mutable = scalar.get(&(b, i)).is_some_and(|a| {
+                            if a.param == CODE {
+                                false
+                            } else if a.param == MEMORY {
+                                true
+                            } else {
+                                native.layout.get(a.param).is_some_and(|rp| {
+                                    native.used.iter().any(|u| {
+                                        u.root == RootType::Descriptor
+                                            && u.user_data == rp.user_data
+                                            && u.kind == ResourceType::Uav
+                                    })
+                                })
+                            }
+                        });
+                        is_mutable.then_some(Op::Read)
+                    } else if name.starts_with("global_atomic_") {
+                        Some(Op::Atomic)
+                    } else {
+                        Some(Op::Write)
+                    }
+                }
+                Fields::Smem { .. }
+                    if name.starts_with("s_load_dword")
+                        && scalar.get(&(b, i)).is_some_and(|a| a.param == MEMORY) =>
+                {
+                    Some(Op::Read)
+                }
+                _ => None,
+            };
+            if let Some(op) = op {
+                match op {
+                    Op::Write => has_write = true,
+                    Op::Atomic => has_atomic = true,
+                    Op::Read => has_read = true,
+                    Op::Sync => {}
+                }
+                ops[b].push((i, op));
+            }
+        }
+    }
+
+    if (!has_write && !has_atomic) || (!has_read && !(has_write && has_atomic)) {
+        return UavOrder::default();
+    }
+
+    let is_conv = |b: usize| conv.get(b).copied().unwrap_or(false);
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut indirect = false;
+    for (b, e) in st.exits.iter().enumerate().take(n) {
+        match *e {
+            LaneExit::Jump(t) if t < n => succ[b].push(t),
+            LaneExit::Branch { taken, not_taken, .. } => {
+                if taken < n {
+                    succ[b].push(taken);
+                }
+                if not_taken < n {
+                    succ[b].push(not_taken);
+                }
+            }
+            LaneExit::Indirect => {
+                indirect = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    if indirect {
+        let mut fence_before_inst = HashSet::new();
+        for (b, block_ops) in ops.iter().enumerate() {
+            for &(i, op) in block_ops {
+                if op == Op::Read || (op == Op::Atomic && has_write) {
+                    fence_before_inst.insert((b, i));
+                }
+            }
+        }
+        return UavOrder {
+            needed: !fence_before_inst.is_empty(),
+            before_inst: HashSet::new(),
+            before_exit: Vec::new(),
+            fence_before_inst,
+        };
+    }
+
+    // For non-convergent blocks: whether a UAV read or atomic is reachable via non-convergent
+    // blocks without first passing through a convergent block or convergent `s_barrier`.
+    let mut local_read = vec![false; n];
+    let mut local_atomic = vec![false; n];
+    let mut passes_through = vec![false; n];
+    for b in 0..n {
+        if is_conv(b) {
+            continue;
+        }
+        let mut hit_sync = false;
+        for &(_, op) in &ops[b] {
+            match op {
+                Op::Sync => {
+                    hit_sync = true;
+                    break;
+                }
+                Op::Read => local_read[b] = true,
+                Op::Atomic => local_atomic[b] = true,
+                Op::Write => {}
+            }
+        }
+        passes_through[b] = !hit_sync;
+    }
+    let mut div_reads_any = local_read;
+    let mut div_reads_atomic = local_atomic;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..n).rev() {
+            if is_conv(b) || !passes_through[b] {
+                continue;
+            }
+            let r = succ[b].iter().any(|&t| !is_conv(t) && div_reads_any[t]);
+            let a = succ[b].iter().any(|&t| !is_conv(t) && div_reads_atomic[t]);
+            if r && !div_reads_any[b] {
+                div_reads_any[b] = true;
+                changed = true;
+            }
+            if a && !div_reads_atomic[b] {
+                div_reads_atomic[b] = true;
+                changed = true;
+            }
+        }
+    }
+
+    let rpo: Vec<usize> = crate::ir::reverse_postorder(&p.blocks)
+        .into_iter()
+        .filter(|&b| b < n)
+        .collect();
+    let mut before_inst: HashSet<(usize, usize)> = HashSet::new();
+    let mut before_exit = vec![false; n];
+    let mut in_state: Vec<(bool, bool)>;
+
+    loop {
+        in_state = vec![(false, false); n];
+        let mut df_changed = true;
+        while df_changed {
+            df_changed = false;
+            for &b in &rpo {
+                let (mut ds, mut da) = in_state[b];
+                for &(i, op) in &ops[b] {
+                    match op {
+                        Op::Sync => {
+                            ds = false;
+                            da = false;
+                        }
+                        Op::Read => {
+                            if before_inst.contains(&(b, i)) {
+                                ds = false;
+                                da = false;
+                            }
+                        }
+                        Op::Atomic => {
+                            if before_inst.contains(&(b, i)) {
+                                ds = false;
+                            }
+                            da = true;
+                        }
+                        Op::Write => {
+                            ds = true;
+                        }
+                    }
+                }
+                if before_exit[b] {
+                    ds = false;
+                    da = false;
+                }
+                if ds || da {
+                    for &t in &succ[b] {
+                        let prev = in_state[t];
+                        let next = (prev.0 || ds, prev.1 || da);
+                        if next != prev {
+                            in_state[t] = next;
+                            df_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut added = false;
+        for &b in &rpo {
+            if !is_conv(b) {
+                continue;
+            }
+            let (mut ds, mut da) = in_state[b];
+            for &(i, op) in &ops[b] {
+                match op {
+                    Op::Sync => {
+                        ds = false;
+                        da = false;
+                    }
+                    Op::Read => {
+                        if before_inst.contains(&(b, i)) {
+                            ds = false;
+                            da = false;
+                        } else if ds || da {
+                            before_inst.insert((b, i));
+                            ds = false;
+                            da = false;
+                            added = true;
+                        }
+                    }
+                    Op::Atomic => {
+                        if before_inst.contains(&(b, i)) {
+                            ds = false;
+                        } else if ds {
+                            before_inst.insert((b, i));
+                            ds = false;
+                            added = true;
+                        }
+                        da = true;
+                    }
+                    Op::Write => {
+                        ds = true;
+                    }
+                }
+            }
+            if !before_exit[b]
+                && (ds || da)
+                && succ[b]
+                    .iter()
+                    .any(|&t| !is_conv(t) && (div_reads_any[t] || ds && div_reads_atomic[t]))
+            {
+                before_exit[b] = true;
+                added = true;
+            }
+            if added {
+                break;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    let mut fence_before_inst = HashSet::new();
+    for &b in &rpo {
+        if is_conv(b) {
+            continue;
+        }
+        let (mut ds, mut da) = in_state[b];
+        for &(i, op) in &ops[b] {
+            match op {
+                Op::Sync => {
+                    ds = false;
+                    da = false;
+                }
+                Op::Read => {
+                    if ds || da {
+                        fence_before_inst.insert((b, i));
+                        ds = false;
+                        da = false;
+                    }
+                }
+                Op::Atomic => {
+                    if ds {
+                        fence_before_inst.insert((b, i));
+                        ds = false;
+                    }
+                    da = true;
+                }
+                Op::Write => {
+                    ds = true;
+                }
+            }
+        }
+    }
+
+    let needed = !before_inst.is_empty()
+        || before_exit.iter().any(|&x| x)
+        || !fence_before_inst.is_empty();
+    UavOrder {
+        needed,
+        before_inst,
+        before_exit,
+        fence_before_inst,
+    }
 }
 
 /// Every per-lane branch (by its block) with its region: the blocks reachable from it that do
@@ -941,6 +1386,159 @@ thread_local! {
     static PAIR_MEETINGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_half_meets`].
     static HALF_MEETS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_wave_exchange`].
+    static WAVE_EXCHANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+
+/// An LDS read and a write share one region that not every lane runs, in a
+/// group of several console waves. A group barrier there waits for threads
+/// that never arrive. Refused when the branch around it cannot be taken by
+/// both halves of the wave.
+pub(super) const MESHLET_LDS_REGION: &str =
+    "an LDS read and write in one lane region of several console waves";
+
+/// The branch around that region has no wave-wide meaning, so both halves
+/// cannot be sent the same way.
+pub(super) const MESHLET_WAVE: &str = "a meshlet branch whose wave-wide meaning is not known";
+
+/// An `s_barrier` stands where not every thread of the group arrives.
+pub(super) const MESHLET_BARRIER: &str = "a group barrier not every thread of the group reaches";
+
+/// The control-flow graph has an indirect exit, so reach cannot be named.
+pub(super) const MESHLET_INDIRECT: &str = "an indirect exit in a group of several console waves";
+
+/// An exchange of the two halves would wait in a block one half does not run.
+pub(super) const MESHLET_HALF: &str = "a meshlet exchange where one half does not run";
+
+/// Whether this program can drop to wave 32 by exchanging inside each console
+/// wave only. Shared memory the console already orders with a group barrier
+/// stays. A new barrier, or a meet the other waves would have to join, is refused.
+pub(super) fn meshlet_exchange(p: &Program, st: &Structured) -> Result<(), &'static str> {
+    let Some(all) = all_lane_blocks(st) else {
+        return Err(MESHLET_INDIRECT);
+    };
+    let Some(group) = every_thread_blocks(st) else {
+        return Err(MESHLET_INDIRECT);
+    };
+    // A read and a write with no all-lane block between them. A commuting
+    // reduction is not one of these. Other hazards the face programs refuse
+    // are ordered by the per-wave meet this path puts in front of each access.
+    if !lds_conflict_blocks(p, st, &all).is_empty() {
+        return Err(MESHLET_LDS_REGION);
+    }
+    for (b, blk) in p.blocks.iter().enumerate() {
+        if blk.insts.iter().any(|i| i.name() == "s_barrier") && !group.get(b).copied().unwrap_or(false) {
+            return Err(MESHLET_BARRIER);
+        }
+    }
+    Ok(())
+}
+
+/// Blocks of a not-all-lane region that both reads and writes LDS, unless
+/// every access there is the same commuting reduction.
+fn lds_conflict_blocks(p: &Program, st: &Structured, all: &[bool]) -> Vec<usize> {
+    let n = st.exits.len();
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        }
+    };
+    let mut region: Vec<usize> = (0..n).collect();
+    fn find(region: &mut [usize], mut b: usize) -> usize {
+        while region[b] != b {
+            region[b] = region[region[b]];
+            b = region[b];
+        }
+        b
+    }
+    for b in 0..n {
+        for t in succ(b) {
+            if !all[b] && !all[t] {
+                let (x, y) = (find(&mut region, b), find(&mut region, t));
+                region[x] = y;
+            }
+        }
+    }
+    let lds_op = |i: &Inst| {
+        let name = i.name();
+        (matches!(i.fields, Fields::Ds { .. })
+            && !name.starts_with("ds_swizzle")
+            && !name.contains("permute"))
+        .then_some(name)
+    };
+    let mut reads = vec![false; n];
+    let mut writes = vec![false; n];
+    for (b, block) in p.blocks.iter().enumerate().take(n) {
+        if all[b] {
+            continue;
+        }
+        let r = find(&mut region, b);
+        for name in block.insts.iter().filter_map(lds_op) {
+            if name.starts_with("ds_read") {
+                reads[r] = true;
+            } else {
+                writes[r] = true;
+                reads[r] |= !(name.starts_with("ds_write_b") || name.starts_with("ds_write2"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for r in (0..n).filter(|&r| reads[r] && writes[r]) {
+        let blocks: Vec<usize> = (0..n).filter(|&b| !all[b] && find(&mut region, b) == r).collect();
+        let mut ops = blocks.iter().flat_map(|&b| p.blocks[b].insts.iter().filter_map(lds_op));
+        if let Some(op) = ops.next()
+            && matches!(
+                op,
+                "ds_add_u32"
+                    | "ds_sub_u32"
+                    | "ds_and_b32"
+                    | "ds_or_b32"
+                    | "ds_xor_b32"
+                    | "ds_min_i32"
+                    | "ds_max_i32"
+                    | "ds_min_u32"
+                    | "ds_max_u32"
+            )
+            && ops.all(|next| next == op)
+        {
+            continue;
+        }
+        out.extend(blocks);
+    }
+    out
+}
+
+/// Per-lane branches around a shared-memory read and write. Empty when the
+/// two halves already run every such access. Marking the branches wave-wide
+/// sends both halves in together; the other console waves do not wait.
+pub(super) fn meshlet_lds_branches(p: &Program, st: &Structured) -> Result<Vec<usize>, &'static str> {
+    let Some(all) = all_lane_blocks(st) else {
+        return Err(MESHLET_INDIRECT);
+    };
+    let blocks = lds_conflict_blocks(p, st, &all);
+    if blocks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(branches) = branches_around(st, &blocks) else {
+        return Err(MESHLET_WAVE);
+    };
+    if branches.is_empty() {
+        return Err(MESHLET_LDS_REGION);
+    }
+    Ok(branches)
+}
+
+/// Runs `f` while each console wave exchanges its two host halves on its own
+/// dwords. The other waves of the group do not wait, and no group barrier is
+/// added in front of an LDS access.
+pub(super) fn with_wave_exchange<R>(f: impl FnOnce() -> R) -> R {
+    let was = WAVE_EXCHANGE.replace(true);
+    let r = f();
+    WAVE_EXCHANGE.set(was);
+    r
 }
 
 
@@ -1133,6 +1731,32 @@ pub(super) fn host_max_wave() -> u32 {
 thread_local! {
     /// A test's host wave size, for its thread only ([`set_host_max_wave`] is the process's).
     pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a console wave64 compute program (a group of more than 32 threads) in which one half
+/// of the wave may load what the other half stored to a UAV, with no `s_barrier` between, keeps
+/// that order on the host (`VICTORY_WAVE64_UAV_ORDER=1`; off by default). On the console the 64
+/// lanes run in lockstep, so a store in one half is done before the next instruction's load in
+/// the other. A 32-lane host (NVIDIA) runs the halves as two waves in any order: the load can see
+/// stale memory (blocks of wrong values). With the switch, a 32-lane host gets a group barrier
+/// with a UAV fence (`dx.op.barrier` mode 1 | 2) before such a load where every thread of the
+/// group runs, and a UAV fence alone inside branches (never a group wait there, which could
+/// hang); a 64-lane host runs the program as one 64-lane wave (`WaveSize(64)`). Programs that
+/// only read, only write, or read before they write are left alone. Part of the shader cache
+/// key. After trustno1-coder/VIctory-NVIDIA 8be4a73fc (GPL-3.0).
+fn uav_order_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_UAV_ORDER.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE64_UAV_ORDER").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`uav_order_on`], for its thread only.
+    pub(super) static TEST_UAV_ORDER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -1395,6 +2019,28 @@ fn whole_wave_side_effect(inst: &Inst) -> bool {
         || matches!(inst.fields, Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. })
 }
 
+/// `s_lshl{1..4}_add_u32` set SCC to the carry out of the 64-bit sum
+/// `(a << n) + b`, as the RDNA 2 ISA has it (`VICTORY_LSHL_ADD_SCC=1`; off by
+/// default: the flag is left as the last instruction set it). Ported from
+/// ProjectLeonida/mandy 1341d658b (GPL-3.0).
+pub(super) fn lshl_add_scc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSHL_ADD_SCC").is_some_and(|v| v == "1"))
+}
+
+/// `v_cvt_{i32,u32,flr_i32,rpi_i32}_f32` clamp their operand before the
+/// conversion (NaN to 0; past the range its top: +inf and 2^31 give
+/// 0x7fffffff, as RDNA 2 does) instead of leaving it to the host's
+/// conversion (`VICTORY_CVT_SATURATE=1`; off by default). In DXIL's own terms
+/// a conversion out of range is undefined and a driver may fold it with what
+/// follows (the culling programs turn `ceil(log2(x))` back into a float for
+/// the level of a depth pyramid they read, where a negative level is a wrong
+/// read). Ported from ProjectLeonida/mandy 1341d658b (GPL-3.0).
+pub(super) fn cvt_saturate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CVT_SATURATE").is_some_and(|v| v == "1"))
+}
+
 impl<'a> Lower<'a> {
     fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
         let p = x.p;
@@ -1498,7 +2144,18 @@ impl<'a> Lower<'a> {
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
                     || !x.st.wide.is_empty();
-                if !crosses && (s.lds_dwords == 0 || group <= 32) {
+                // Meshlets: exchange inside each console wave, and do not put a
+                // group barrier in front of every LDS access. The caller has
+                // already refused a pattern this cannot order.
+                if WAVE_EXCHANGE.get() {
+                    let all = all_lane_blocks(x.st).unwrap_or_default();
+                    wave = 32;
+                    split_lds = false;
+                    if crosses {
+                        exchange = Some((s.lds_dwords, group <= 32, all));
+                        s.lds_dwords += 2 * group.div_ceil(64);
+                    }
+                } else if !crosses && (s.lds_dwords == 0 || group <= 32) {
                     wave = 32;
                 } else {
                     // (Groups of several console waves too: each console wave is two host
@@ -1589,17 +2246,47 @@ impl<'a> Lower<'a> {
         // Room for one dword pair per console wave per meet, behind the program's LDS.
         // A site that does not fit is refused rather than declared past the host's 32 KiB.
         let half_meet = HALF_MEETS.get() && s.wave_size == Some(32);
-        let (meet_base, meet_cap, meet_waves, meet_tally, wave_all, group_all) = if half_meet {
+        let wave_exchange = WAVE_EXCHANGE.get() && s.wave_size == Some(32) && !half_meet;
+        let mut exchange_uav = false;
+        let (meet_base, meet_cap, meet_waves, meet_tally, wave_all, group_all) = if half_meet || wave_exchange {
             let group = s.threads.map(|t| t.into_iter().product::<u32>()).unwrap_or(0);
             let waves = group.div_ceil(64).max(1);
             // Three dwords past the table count meetings, wait polls and wait atomics.
             let spare = HOST_LDS_DWORDS.saturating_sub(s.lds_dwords).saturating_sub(3);
             let per = 2 * waves;
-            let cap = if per == 0 { 0 } else { spare / per };
-            let base = s.lds_dwords;
-            s.lds_dwords += cap * per;
-            let tally = s.lds_dwords;
-            s.lds_dwords += 3;
+            // Meshlets reuse one pair per console wave. Both halves run the same
+            // meets in order, and each visit raises the count. The face shader
+            // keeps a pair for every site.
+            let cap = if per == 0 {
+                0
+            } else if wave_exchange {
+                u32::from(spare >= per)
+            } else {
+                spare / per
+            };
+            // The declaration already fills the 32 KiB. The exchange pair, the
+            // one reused meet and the wave counter move to a buffer. The
+            // shader's own shared memory is left where it is.
+            let uav = wave_exchange
+                && cap == 0
+                && waves == super::shader::MESHLET_SCRATCH_WAVES
+                && exchange.is_some()
+                && halves.is_some();
+            let (base, cap, tally) = if uav {
+                s.lds_dwords = s.lds_dwords.saturating_sub(2 * waves + 1);
+                if let Some(ex) = exchange.as_mut() {
+                    ex.0 = 0;
+                }
+                halves = Some(super::shader::MESHLET_SCRATCH_STRIDE - 1);
+                exchange_uav = true;
+                (2 * waves, 1, 0)
+            } else {
+                let base = s.lds_dwords;
+                s.lds_dwords += cap * per;
+                let tally = s.lds_dwords;
+                s.lds_dwords += 3;
+                (base, cap, tally)
+            };
             (
                 base,
                 cap,
@@ -1646,6 +2333,46 @@ impl<'a> Lower<'a> {
                 .collect()
         } else {
             HashSet::new()
+        };
+        let uav_ord = match x.native.io {
+            StageIo::Cs(cs) if writes_uavs && x.native.wave64 && uav_order_on() => {
+                let group = cs.threads.iter().product::<u32>();
+                let host = host_max_wave();
+                if group > 32 && (host >= 64 || host == 32) {
+                    // A loop closed by a plain jump: a lane still in it at the iteration limit
+                    // leaves the program there (`abort_block`), so no block is sure to see every
+                    // thread of the group, and only fences are made.
+                    let cut_short = {
+                        let order = crate::ir::reverse_postorder(&p.blocks);
+                        let mut place = vec![usize::MAX; p.blocks.len()];
+                        for (n, &b) in order.iter().enumerate() {
+                            place[b] = n;
+                        }
+                        let back = |from: usize, to: usize| {
+                            let at = |b: usize| place.get(b).copied().unwrap_or(usize::MAX);
+                            at(from) != usize::MAX && at(to) <= at(from)
+                        };
+                        x.st.exits.iter().enumerate().any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)))
+                    };
+                    let conv = if host == 32 && !cut_short {
+                        all_lane_blocks_of(x.st, group > 64).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let ord = uav_order(p, x.st, x.native, x.res, &conv, &fence_only);
+                    if ord.needed && host >= 64 {
+                        s.wave_size = Some(64);
+                        UavOrder::default()
+                    } else if host == 32 {
+                        ord
+                    } else {
+                        UavOrder::default()
+                    }
+                } else {
+                    UavOrder::default()
+                }
+            }
+            _ => UavOrder::default(),
         };
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
@@ -1795,6 +2522,9 @@ impl<'a> Lower<'a> {
             flat: None,
             no_barrier,
             fence_only,
+            uav_before_inst: uav_ord.before_inst,
+            uav_before_exit: uav_ord.before_exit,
+            uav_fence_before_inst: uav_ord.fence_before_inst,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -1824,6 +2554,10 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             abort: None,
             half_meet,
+            wave_exchange,
+            exchange_uav,
+            scratch_base: None,
+            scratch_uav: None,
             meet_base,
             meet_cap,
             meet_waves,
@@ -2479,10 +3213,15 @@ impl<'a> Lower<'a> {
         if self.s.lds_dwords > HOST_LDS_DWORDS {
             return Err(unsupported(0, LDS_PAST));
         }
-        if self.half_meet {
+        if self.half_meet || self.wave_exchange {
             // The meet slots start at zero, then the wave counter, both before any thread leaves.
+            if self.exchange_uav {
+                self.take_scratch();
+            }
             self.zero_meet_slots();
             let _ = self.wave_base();
+        }
+        if self.half_meet {
             self.meet_uav = Some(self.s.root_uav_handle(super::shader::SLOT_MEET));
         }
         let order = crate::ir::reverse_postorder(&p.blocks);
@@ -2616,6 +3355,9 @@ impl<'a> Lower<'a> {
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
+            }
+            if self.uav_before_exit.get(b).copied().unwrap_or(false) {
+                self.uav_sync();
             }
             self.exit(b)?;
             // After the exit: a meet while the branch is emitted moves the terminator
@@ -4643,6 +5385,97 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Byte offset of scratch dword `dword` in this group's region.
+    fn scratch_byte(&mut self, block: usize, dword: V) -> V {
+        let base = self.scratch_base.expect("meshlet scratch base");
+        let four = self.s.m.i32(4);
+        let bytes = self.s.m.bin(block, Bin::Mul, dword, four);
+        self.s.m.bin(block, Bin::Add, base, bytes)
+    }
+
+    /// `atomicBinOp` on the scratch buffer. `op` is DXIL's code (add 0, exchange 8).
+    /// The result is the value that was there.
+    fn uav_atomic(&mut self, block: usize, op: u32, byte: V, value: V) -> V {
+        let h = self.scratch_uav.expect("meshlet scratch buffer");
+        let iu = self.s.m.undef(self.s.t.i32);
+        let code = self.s.m.i32(op);
+        self.s.op(
+            block,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            self.s.t.i32,
+            78,
+            &[h, code, byte, iu, iu, value],
+        )
+    }
+
+    /// One ticket for this group, broadcast through shared dword 0, which the
+    /// shader may use only after the barrier that follows the load.
+    fn take_scratch(&mut self) {
+        let h = self.s.root_uav_handle(super::shader::SLOT_MESHLET);
+        self.scratch_uav = Some(h);
+        let entry = self.s.entry;
+        let i32t = self.s.t.i32;
+        let flat = self.s.op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let zero = self.s.m.i32(0);
+        let first = self.s.m.cmp(entry, pred::EQ, flat, zero);
+        let (yes, no, mid) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(entry, Term::CondBr(first, yes, no));
+        let one = self.s.m.i32(1);
+        let ticket = self.uav_atomic(yes, 0, zero, one);
+        let lds = self.s.lds();
+        let slot0 = self.s.m.element(yes, lds, zero);
+        self.s.m.store(yes, slot0, ticket);
+        self.s.m.terminate(yes, Term::Br(mid));
+        self.s.m.terminate(no, Term::Br(mid));
+        self.group_sync(mid);
+        let slot0_mid = self.s.m.element(mid, lds, zero);
+        let loaded = self.s.m.load(mid, slot0_mid);
+        let groups = self.s.m.i32(super::shader::MESHLET_SCRATCH_GROUPS);
+        let which = self.s.m.bin(mid, Bin::URem, loaded, groups);
+        let stride = self.s.m.i32(super::shader::MESHLET_SCRATCH_STRIDE);
+        let region = self.s.m.bin(mid, Bin::Mul, which, stride);
+        let base_d = self.s.m.bin(mid, Bin::Add, region, one);
+        let four = self.s.m.i32(4);
+        self.scratch_base = Some(self.s.m.bin(mid, Bin::Mul, base_d, four));
+        self.s.entry = mid;
+    }
+
+    /// Zero this group's scratch, then one barrier, so the meets start at zero.
+    fn zero_scratch(&mut self) {
+        let entry = self.s.entry;
+        let i32t = self.s.t.i32;
+        let flat = self.s.op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let stride = self.s.m.i32(super::shader::MESHLET_SCRATCH_STRIDE);
+        let inside = self.s.m.cmp(entry, pred::IULT, flat, stride);
+        let (yes, no, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(entry, Term::CondBr(inside, yes, no));
+        let byte = self.scratch_byte(yes, flat);
+        let zero = self.s.m.i32(0);
+        let _ = self.uav_atomic(yes, 8, byte, zero);
+        self.s.m.terminate(yes, Term::Br(join));
+        self.s.m.terminate(no, Term::Br(join));
+        self.group_sync(join);
+        self.s.entry = join;
+    }
+
+    fn wave_base_uav(&mut self, slot: u32) -> Option<V> {
+        let (e, i32t) = (self.s.entry, self.s.t.i32);
+        let dword = self.s.m.i32(slot);
+        let byte = self.scratch_byte(e, dword);
+        let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let zero = self.s.m.i32(0);
+        let first = self.s.m.cmp(e, pred::EQ, lane, zero);
+        let k32 = self.s.m.i32(32);
+        let add = self.s.m.select(e, first, k32, zero);
+        let old = self.uav_atomic(e, 0, byte, add);
+        let base = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
+        self.s.flags |= flags::WAVE_OPS;
+        self.wave_base = Some(base);
+        self.wave_rank = Some(lane);
+        Some(base)
+    }
+
     /// A console wave64 program in host waves of 32: the first console thread of this host wave
     /// (0, 32, 64, ...). A GPU need not give a host wave consecutive thread indices (NVIDIA's
     /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: every thread
@@ -4652,6 +5485,9 @@ impl<'a> Lower<'a> {
         let slot = self.halves.or(self.ticket)?;
         if let Some(v) = self.wave_base {
             return Some(v);
+        }
+        if self.exchange_uav {
+            return self.wave_base_uav(slot);
         }
         let (e, i32t) = (self.s.entry, self.s.t.i32);
         let w = self.s.wave_size.unwrap_or(32);
@@ -4974,7 +5810,19 @@ impl<'a> Lower<'a> {
     fn order_waves(&mut self, block: usize, everyone: bool) -> usize {
         // A meet or a group barrier ends a run of reads: the next access orders again.
         self.lds_run = None;
-        let done = if !self.half_meet || everyone {
+        // Meshlets exchange inside one console wave. The other waves do not wait.
+        // A meet in a block one half skips is refused, not turned into a group barrier.
+        let done = if self.wave_exchange && !everyone {
+            if !self.both_halves(self.cur_ir) {
+                if self.meet_refuse.is_none() {
+                    need(self.cur_ir);
+                    self.meet_refuse = Some(MESHLET_HALF);
+                }
+                block
+            } else {
+                self.half_meet_at(block)
+            }
+        } else if !self.half_meet || everyone {
             #[cfg(test)]
             self.group_sync_blocks.push(self.cur_ir);
             self.group_sync(block);
@@ -5000,14 +5848,20 @@ impl<'a> Lower<'a> {
     /// The first lane of each half publishes the next count; the other half reads that dword
     /// until the count has reached this visit. A later visit of a loop does not reuse the count.
     fn half_meet_at(&mut self, block: usize) -> usize {
-        if self.meets >= self.meet_cap {
+        // One reused pair for meshlets: the halves take the same path, so the
+        // next visit is a higher count on the same dwords. The face shader
+        // gives every site its own pair.
+        let reuse = self.wave_exchange;
+        if (!reuse && self.meets >= self.meet_cap) || (reuse && self.meet_cap == 0) {
             if self.meet_refuse.is_none() {
                 self.meet_refuse = Some("more half-meets than the group memory holds");
             }
             return block;
         }
-        let site = self.meets;
-        self.meets += 1;
+        let site = if reuse { 0 } else { self.meets };
+        if !reuse {
+            self.meets += 1;
+        }
         #[cfg(test)]
         {
             self.half_meet_count += 1;
@@ -5040,9 +5894,14 @@ impl<'a> Lower<'a> {
         // so the publisher is the only writer of its dword.
         let (yes, no, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(block, Term::CondBr(first, yes, no));
-        let lds = self.s.lds();
-        let mine = self.s.m.element(yes, lds, index);
-        let old_yes = self.s.m.atomic(yes, Rmw::Add, mine, one);
+        let old_yes = if self.exchange_uav {
+            let byte = self.scratch_byte(yes, index);
+            self.uav_atomic(yes, 0, byte, one)
+        } else {
+            let lds = self.s.lds();
+            let mine = self.s.m.element(yes, lds, index);
+            self.s.m.atomic(yes, Rmw::Add, mine, one)
+        };
         self.s.m.terminate(yes, Term::Br(join));
         self.s.m.terminate(no, Term::Br(join));
         let i32t = self.s.t.i32;
@@ -5056,8 +5915,14 @@ impl<'a> Lower<'a> {
         let polls = self.s.m.phi(wait, i32t);
         let (lyes, lno, ljoin) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(wait, Term::CondBr(first, lyes, lno));
-        let theirs = self.s.m.element(lyes, lds, other);
-        let seen_yes = self.s.m.load_volatile(lyes, theirs);
+        let seen_yes = if self.exchange_uav {
+            let byte = self.scratch_byte(lyes, other);
+            self.uav_atomic(lyes, 0, byte, zero)
+        } else {
+            let lds = self.s.lds();
+            let theirs = self.s.m.element(lyes, lds, other);
+            self.s.m.load_volatile(lyes, theirs)
+        };
         self.s.m.terminate(lyes, Term::Br(ljoin));
         self.s.m.terminate(lno, Term::Br(ljoin));
         let seen_lane = self.s.m.phi(ljoin, i32t);
@@ -5069,12 +5934,14 @@ impl<'a> Lower<'a> {
         let start = self.s.m.i32(0);
         self.s.m.set_phi(polls, vec![(start, join), (polled, ljoin)]);
         self.cur = done;
-        let who = self.tally_lane(done);
-        let guarded = self.begin_guarded(Some(who));
-        let here = self.cur;
-        self.lds_tally(here, 0, one);
-        self.lds_tally(here, 1, polled);
-        self.end_guarded(guarded, &[]);
+        if !self.exchange_uav {
+            let who = self.tally_lane(done);
+            let guarded = self.begin_guarded(Some(who));
+            let here = self.cur;
+            self.lds_tally(here, 0, one);
+            self.lds_tally(here, 1, polled);
+            self.end_guarded(guarded, &[]);
+        }
         let after = self.cur;
         // The rest of this instruction was aimed at the block the meet closed.
         self.s.m.continues(block, after);
@@ -5130,6 +5997,10 @@ impl<'a> Lower<'a> {
 
     /// Zeroes the meet table. Every thread runs it, then one group barrier, before any meet.
     fn zero_meet_slots(&mut self) {
+        if self.exchange_uav {
+            self.zero_scratch();
+            return;
+        }
         if self.meet_cap == 0 {
             return;
         }
@@ -5192,18 +6063,32 @@ impl<'a> Lower<'a> {
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
         let index = self.s.m.bin(at, Bin::Add, pair, half);
-        let lds = self.s.lds();
-        let ptr = self.s.m.element(at, lds, index);
-        self.s.m.store(at, ptr, mine);
-        let at = self.order_waves(at, self.reached_by_group());
+        if self.exchange_uav {
+            let byte = self.scratch_byte(at, index);
+            let _ = self.uav_atomic(at, 8, byte, mine);
+        } else {
+            let lds = self.s.lds();
+            let ptr = self.s.m.element(at, lds, index);
+            self.s.m.store(at, ptr, mine);
+        }
+        // A meshlet exchange waits for the other half of this console wave only.
+        let everyone = !self.wave_exchange && self.reached_by_group();
+        let at = self.order_waves(at, everyone);
         let one = self.s.m.i32(1);
         let k1 = self.s.m.bin(at, Bin::Add, pair, one);
-        let p0 = self.s.m.element(at, lds, pair);
-        let p1 = self.s.m.element(at, lds, k1);
-        let lo = self.s.m.load(at, p0);
-        let hi = self.s.m.load(at, p1);
+        let (lo, hi) = if self.exchange_uav {
+            let b0 = self.scratch_byte(at, pair);
+            let b1 = self.scratch_byte(at, k1);
+            let zero = self.s.m.i32(0);
+            (self.uav_atomic(at, 0, b0, zero), self.uav_atomic(at, 0, b1, zero))
+        } else {
+            let lds = self.s.lds();
+            let p0 = self.s.m.element(at, lds, pair);
+            let p1 = self.s.m.element(at, lds, k1);
+            (self.s.m.load(at, p0), self.s.m.load(at, p1))
+        };
         // the slots are written again only after every thread read them
-        let _at = self.order_waves(at, self.reached_by_group());
+        let _at = self.order_waves(at, everyone);
         Ok((lo, hi))
     }
 
@@ -6667,6 +7552,32 @@ impl<'a> Lower<'a> {
                 self.meet();
             }
         }
+        // Meshlets: the same per-wave meet, only where both halves run and the
+        // other console waves do not. A group barrier here would wait for a
+        // wave that took the other side. Consecutive reads share one meet.
+        if !self.split_lds
+            && self.wave_exchange
+            && matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+            && !self.reached_by_group()
+            && self.both_halves(self.cur_ir)
+        {
+            let write = !name.starts_with("ds_read");
+            let owed = write || self.lds_run != Some(false);
+            if owed {
+                self.cur = self.order_waves(self.cur, false);
+            }
+            self.lds_run = Some(write);
+        }
+        let uav_barrier_emitted = if self.uav_before_inst.contains(&(b, i)) {
+            self.uav_sync();
+            true
+        } else if self.uav_fence_before_inst.contains(&(b, i)) {
+            self.memory_fence();
+            true
+        } else {
+            false
+        };
         // The structure builder's threads take turns through atomics (a tree
         // built from its leaves up): what one wrote before its atomic is
         // seen by the thread that comes after it. The console's program
@@ -6675,7 +7586,7 @@ impl<'a> Lower<'a> {
         let ordered = (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
             && crate::spill::is_spilled(self.x.native)
             && super::builder_fences();
-        if ordered {
+        if ordered && !uav_barrier_emitted {
             self.memory_fence();
         }
         let r = match &inst.fields {
@@ -6762,6 +7673,15 @@ impl<'a> Lower<'a> {
     /// Writes to buffers made before are seen, by every group, before those made after.
     fn memory_fence(&mut self) {
         let (mode, void) = (self.s.m.i32(2), self.s.t.void);
+        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// A thread-group barrier with a global UAV fence (`dx.op.barrier` mode `1 | 2`): orders
+    /// cross-half UAV writes before later UAV loads when a console wave64 runs as 32-lane host
+    /// waves ([`uav_order_on`]). A fence alone when group syncs are off ([`super::group_sync`]).
+    fn uav_sync(&mut self) {
+        let mode = if super::group_sync() == 0 { 2 } else { 1 | 2 };
+        let (mode, void) = (self.s.m.i32(mode), self.s.t.void);
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
 
@@ -7289,9 +8209,20 @@ impl<'a> Lower<'a> {
             }
             "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let k = self.s.m.i32(u32::from(name.as_bytes()[6] - b'0'));
+                let n = u32::from(name.as_bytes()[6] - b'0');
+                let k = self.s.m.i32(n);
                 let t = self.s.m.bin(c, Bin::Shl, a, k);
-                (self.s.m.bin(c, Bin::Add, t, b), None)
+                let r = self.s.m.bin(c, Bin::Add, t, b);
+                // SCC: whether `(a << n) + b` needs a 33rd bit ([`lshl_add_scc`]):
+                // bits shifted out of `a`, or the add wrapping.
+                let scc = lshl_add_scc().then(|| {
+                    let (back, z) = (self.s.m.i32(32 - n), self.s.m.i32(0));
+                    let out = self.s.m.bin(c, Bin::LShr, a, back);
+                    let shifted_out = self.s.m.cmp(c, pred::NE, out, z);
+                    let wrapped = self.s.m.cmp(c, pred::IULT, r, t);
+                    self.s.m.bin(c, Bin::Or, shifted_out, wrapped)
+                });
+                (r, scc)
             }
             "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -9911,13 +10842,40 @@ impl<'a> Lower<'a> {
                     a = self.unary(27, a);
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
-                // hardware does (checked on the RX 6700 XT and WARP).
+                // hardware does (checked on the RX 6700 XT and WARP). With
+                // [`cvt_saturate`] the operand is also clamped here first.
                 let op = if name == "v_cvt_u32_f32" {
                     Cast::FpToUi
                 } else {
                     Cast::FpToSi
                 };
+                let over = if cvt_saturate() {
+                    // The bounds are the largest floats inside the range; past
+                    // the top the result is the range's top after the cast.
+                    let (low, high, top) = if name == "v_cvt_u32_f32" {
+                        (0.0f32, 4_294_967_040.0f32, u32::MAX)
+                    } else {
+                        (-2_147_483_648.0f32, 2_147_483_520.0f32, i32::MAX as u32)
+                    };
+                    let nan = self.is_nan_f32(a);
+                    let (low, high) = (self.s.m.f32(low.to_bits()), self.s.m.f32(high.to_bits()));
+                    let over = self.s.m.cmp(c, pred::OGT, a, high);
+                    let t = self.binary(35, a, low);
+                    let t = self.binary(36, t, high);
+                    let zero = self.s.m.f32(0);
+                    a = self.s.m.select(c, nan, zero, t);
+                    Some((over, top))
+                } else {
+                    None
+                };
                 let r = self.s.m.cast(c, op, a, self.s.t.i32);
+                let r = match over {
+                    Some((over, top)) => {
+                        let top = self.s.m.i32(top);
+                        self.s.m.select(c, over, top, r)
+                    }
+                    None => r,
+                };
                 int(self, r)
             }
             "v_cvt_f32_f64" => {
