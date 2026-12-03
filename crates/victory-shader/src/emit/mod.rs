@@ -159,6 +159,80 @@ pub fn loop_limit() -> u32 {
     })
 }
 
+/// Loop limits of single programs (`VICTORY_SHADER_LOOP_LIMIT_OF=<hash>:<limit>,...`): the 16
+/// hex digits a run's log names a shader by (the start of the BLAKE3 hash of its container), and
+/// the limit of that program's loops in place of its stage's. For programs whose loops go round
+/// long past what they compute. Part of the translation: the shader cache keys the programs
+/// named here apart by their limit. Unset, [`PROGRAM_LOOP_LIMITS_BY_DEFAULT`]; set empty, none.
+pub fn program_loop_limits() -> &'static [(String, u32)] {
+    static LIMITS: std::sync::OnceLock<Vec<(String, u32)>> = std::sync::OnceLock::new();
+    LIMITS.get_or_init(|| {
+        let value = std::env::var("VICTORY_SHADER_LOOP_LIMIT_OF").ok();
+        parse_program_loop_limits(Some(
+            value.as_deref().unwrap_or(PROGRAM_LOOP_LIMITS_BY_DEFAULT),
+        ))
+    })
+}
+
+/// `CS_ShadowTileBalanceRTCost` (`7b2c3c1db2298f44`, game build 1.0.2.1) walks an index range
+/// whose loop ran toward the compute cap (4,096 rounds) on a frame of the boat scene; at 1,024
+/// (4 times what the scene needed: 256 drew the same) an RTX 2080 Ti's replayed frame took
+/// 0.88 ms less, picture unchanged (upstream, 2026-12-02).
+const PROGRAM_LOOP_LIMITS_BY_DEFAULT: &str = "7b2c3c1db2298f44:1024";
+
+/// The loop limit of its own [`program_loop_limits`] names for the program in `container`.
+pub fn program_loop_limit(container: &[u8]) -> Option<u32> {
+    program_loop_limit_in(program_loop_limits(), container)
+}
+
+/// `VICTORY_SHADER_LOOP_LIMIT_OF`'s value: entries that are not a hash of 16 hex digits and a
+/// limit of at least 1 are left out. Pure, for testing.
+fn parse_program_loop_limits(value: Option<&str>) -> Vec<(String, u32)> {
+    value
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|entry| {
+            let (hash, limit) = entry.split_once(':')?;
+            let hash = hash.trim().to_ascii_lowercase();
+            let limit = parse_set(Some(limit), 0, u32::MAX);
+            (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && limit > 0)
+                .then_some((hash, limit))
+        })
+        .collect()
+}
+
+/// The limit `limits` names for `container` (hashed only when there are any). Pure, for testing.
+fn program_loop_limit_in(limits: &[(String, u32)], container: &[u8]) -> Option<u32> {
+    if limits.is_empty() {
+        return None;
+    }
+    let hash = blake3::hash(container).to_hex();
+    limits
+        .iter()
+        .find(|(h, _)| h.as_str() == &hash[..16])
+        .map(|&(_, limit)| limit)
+}
+
+thread_local! {
+    /// The loop limit of its own [`program_loop_limit`] found for the program translated on
+    /// this thread.
+    static PROGRAM_LOOP_LIMIT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The loop limit of its own of the program being translated on this thread, if it has one.
+fn translating_loop_limit() -> Option<u32> {
+    PROGRAM_LOOP_LIMIT.with(std::cell::Cell::get)
+}
+
+/// Runs `f`, which translates the program in `container`, with the loop limit of its own
+/// [`program_loop_limits`] names for it.
+fn with_program_loop_limit<R>(container: &[u8], f: impl FnOnce() -> R) -> R {
+    let was = PROGRAM_LOOP_LIMIT.with(|l| l.replace(program_loop_limit(container)));
+    let r = f();
+    PROGRAM_LOOP_LIMIT.with(|l| l.set(was));
+    r
+}
+
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
 /// lane's (`lower.rs` `first_lane`); on unless `VICTORY_HELPER_OWN=0`. Part of the translation:
 /// the shader cache keys on it.
@@ -613,22 +687,24 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
-    let first = emit_once(c, native, p, st, io, res);
-    if !matches!(first, Err(ShaderError::Unsupported { .. })) || !loops_wave(native) {
-        return first;
-    }
-    LOOPS_OFF.with(|off| off.set(true));
-    let again = emit_once(c, native, p, st, io, res);
-    LOOPS_OFF.with(|off| off.set(false));
-    match again {
-        Ok(shader) => {
-            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
-                eprintln!("WAVE-LOOPS left out: the program translates without them");
-            }
-            Ok(shader)
+    with_program_loop_limit(c.raw, || {
+        let first = emit_once(c, native, p, st, io, res);
+        if !matches!(first, Err(ShaderError::Unsupported { .. })) || !loops_wave(native) {
+            return first;
         }
-        Err(_) => first,
-    }
+        LOOPS_OFF.with(|off| off.set(true));
+        let again = emit_once(c, native, p, st, io, res);
+        LOOPS_OFF.with(|off| off.set(false));
+        match again {
+            Ok(shader) => {
+                if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                    eprintln!("WAVE-LOOPS left out: the program translates without them");
+                }
+                Ok(shader)
+            }
+            Err(_) => first,
+        }
+    })
 }
 
 thread_local! {
@@ -1794,6 +1870,29 @@ mod tests {
         for bad in ["", "0", "-5", "lots", "0x", "4294967296"] {
             assert_eq!(parse_loop_limit(Some(bad)), LOOP_LIMIT, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn programs_named_with_a_loop_limit_are_found_by_the_hash_of_their_container() {
+        use super::{parse_program_loop_limits, program_loop_limit_in};
+        let a = blake3::hash(b"one container").to_hex()[..16].to_owned();
+        let b = blake3::hash(b"another").to_hex()[..16].to_owned();
+        let limits = parse_program_loop_limits(Some(&format!(" {}:32, {b}:0x20,", a.to_uppercase())));
+        assert_eq!(limits, [(a.clone(), 32), (b, 32)]);
+        assert_eq!(program_loop_limit_in(&limits, b"one container"), Some(32));
+        assert_eq!(program_loop_limit_in(&limits, b"another"), Some(32));
+        assert_eq!(program_loop_limit_in(&limits, b"not named"), None);
+        assert_eq!(program_loop_limit_in(&[], b"one container"), None, "unset, nothing is named");
+        // a hash that is not 16 hex digits, a limit of 0 or none, and no colon are left out
+        for bad in [format!("{}:32", &a[..15]), format!("{a}z:32"), format!("{a}:0"), format!("{a}:"), a.clone()] {
+            assert_eq!(parse_program_loop_limits(Some(&bad)), [], "{bad:?}");
+        }
+        assert_eq!(parse_program_loop_limits(None), []);
+        // The default names CS_ShadowTileBalanceRTCost at 1,024.
+        assert_eq!(
+            parse_program_loop_limits(Some(super::PROGRAM_LOOP_LIMITS_BY_DEFAULT)),
+            [("7b2c3c1db2298f44".to_owned(), 1024)]
+        );
     }
     use super::container::SigElement;
     use super::shader::Shader;

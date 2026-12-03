@@ -1678,6 +1678,21 @@ pub fn set_host_rdna(on: bool) {
     HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// `VICTORY_LEGACY_FINITE`: the values a legacy multiply takes as numbers and no infinities
+/// ([`super::bitcode::opt::Module::assumed_finite`]): 1 constant buffer reads, 2 texture
+/// reads, 4 buffer reads, 8 sums, products, selects, minima and maxima of such values, 16 a
+/// loop's phi of them. Default 31 (all of them); `0` proves each one.
+fn legacy_finite() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        std::env::var("VICTORY_LEGACY_FINITE")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(31)
+            & 31
+    })
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`host_rdna`], for its thread only.
@@ -5259,30 +5274,35 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        if host_rdna() & super::rdna::LEGACY != 0 {
-            let m = self.s.m.bin(c, Bin::Mul, a, b);
-            let zero = self.s.m.f32(0);
-            // A product is not 0 only where one factor is 0 and the other an
-            // infinity or no number: never of a value with itself, nor of two
-            // finite ones, and only where the finite one of two is 0.
-            let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
-            let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
-                return m;
-            }
-            let asked = match (fa, fb) {
-                (true, _) => a,
-                (_, true) => b,
-                _ => {
-                    let (a, b) = (self.unary(6, a), self.unary(6, b));
-                    self.binary(36, a, b)
-                }
-            };
+        let m = self.s.m.bin(c, Bin::Mul, a, b);
+        let zero = self.s.m.f32(0);
+        // A product is not 0 only where one factor is 0 and the other an
+        // infinity or no number: never of a value with itself, nor of two
+        // finite ones, and only where the finite one of two is 0.
+        // `VICTORY_LEGACY_FINITE` extends "finite" from what the bounds prove
+        // to reads and the values they make (`assumed_finite`).
+        let k = legacy_finite();
+        let (fa, fb) = (
+            self.s.m.assumed_finite(a, k, 8),
+            self.s.m.assumed_finite(b, k, 8),
+        );
+        let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+        if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
+            return m;
+        }
+        if fa || fb {
+            // The finite one's zero is the only thing left to test; the other
+            // factor can be an infinity or no number there.
+            let asked = if fa { a } else { b };
             let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
             return self.s.m.select(c, z, zero, m);
         }
-        let m = self.s.m.bin(c, Bin::Mul, a, b);
-        let zero = self.s.m.f32(0);
+        if host_rdna() & super::rdna::LEGACY != 0 {
+            let (a, b) = (self.unary(6, a), self.unary(6, b));
+            let asked = self.binary(36, a, b);
+            let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
+            return self.s.m.select(c, z, zero, m);
+        }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
         let z = self.s.m.bin(c, Bin::Or, az, bz);
@@ -15104,6 +15124,12 @@ impl<'a> Lower<'a> {
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT => 1 << 12,
             named => named,
+        };
+        // A program named with a limit of its own (`VICTORY_SHADER_LOOP_LIMIT_OF`) has it in
+        // place of its stage's.
+        let limit = match super::loop_limit() {
+            LOOP_LIMIT => super::translating_loop_limit().unwrap_or(limit),
+            _ => limit,
         };
         let limit = self.s.m.i32(limit);
         self.counters

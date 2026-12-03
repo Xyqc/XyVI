@@ -47,7 +47,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 38] = [
+const KEYED: [&str; 39] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -86,6 +86,7 @@ const KEYED: [&str; 38] = [
     "VICTORY_LSHL_ADD_SCC",
     "VICTORY_CVT_SATURATE",
     "VICTORY_WAVE64_UAV_ORDER",
+    "VICTORY_LEGACY_FINITE",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -230,6 +231,15 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         hasher.update(&key);
         hasher.update(b"pixel-mask");
         key = *hasher.finalize().as_bytes();
+    }
+    // A program with a loop limit of its own (`VICTORY_SHADER_LOOP_LIMIT_OF`) has its own
+    // key, the variant's with the limit; every other program keeps the one it had.
+    if let Some(limit) = victory_shader::emit::program_loop_limit(container) {
+        let mut named = blake3::Hasher::new();
+        named.update(&key);
+        named.update(b"VICTORY_SHADER_LOOP_LIMIT_OF=");
+        named.update(&limit.to_le_bytes());
+        key = *named.finalize().as_bytes();
     }
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &key, container, translate),
@@ -616,6 +626,8 @@ mod tests {
         // `VICTORY_BVH_BUILDER` too), and `host_settings` (`host_rdna`).
         const ELSEWHERE: &[&str] = &[
             "VICTORY_SHADER_LOOP_LIMIT",
+            // Keyed only for the programs it names, each with its own limit (`shader_variant_as`).
+            "VICTORY_SHADER_LOOP_LIMIT_OF",
             "VICTORY_GROUP_SYNC",
             "VICTORY_EARLY_DEPTH",
             "VICTORY_SHADER_OPT",

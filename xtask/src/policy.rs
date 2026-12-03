@@ -10,8 +10,10 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-// (The translator's one file is 570 KiB of source.)
-const MAX_FILE_SIZE: usize = 640 * 1024;
+// (The translator's one file is 677 KiB of source: the meshlet collector machinery and the
+// console's per-wave meet lowering live in it. 768 KiB keeps the size guard while leaving that
+// source room; binary data is still caught by the magic and NUL checks below.)
+const MAX_FILE_SIZE: usize = 768 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[

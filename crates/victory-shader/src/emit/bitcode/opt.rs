@@ -752,6 +752,70 @@ impl Module {
         }
     }
 
+    /// Whether `v` is taken as a number and no infinity: [`Self::bounded`], or (`VICTORY_LEGACY_FINITE` bits)
+    /// a value read from a constant buffer (1), a texture (2) or a buffer (4), with 8 the sums,
+    /// products, selects, minima and maxima of such values (an overflow to infinity is taken
+    /// not to happen), and with 16 a loop's phi of them. Only the legacy multiply asks: it
+    /// differs from a plain one where one factor is 0 and the other an infinity or no number.
+    pub(crate) fn assumed_finite(&self, v: V, bits: u32, depth: u32) -> bool {
+        if self.bounded(v, 12).is_some() {
+            return true;
+        }
+        if bits == 0 {
+            return false;
+        }
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        let V::Inst(i) = v else { return false };
+        let of = |x: V| self.assumed_finite(x, bits, depth);
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, x) => of(*x),
+            Op::Extract(agg, _) => {
+                let V::Inst(j) = *agg else { return false };
+                let call = &self.insts[j as usize].op;
+                let Op::Call(_, args) = call else { return false };
+                let code = args.first().and_then(|a| self.int_k(*a));
+                let Some((_, code)) = code else { return false };
+                match code {
+                    59 => bits & 1 != 0,
+                    60..=66 | 73 => bits & 2 != 0,
+                    68 | 139 => bits & 4 != 0,
+                    _ => false,
+                }
+            }
+            Op::Bin(Bin::Mul | Bin::Add | Bin::Sub, a, b) if bits & 8 != 0 => of(*a) && of(*b),
+            Op::Select(_, a, b) if bits & 8 != 0 => of(*a) && of(*b),
+            // A lane read moves a value, it makes none; the sums, products and minima of such
+            // values (8) overflow to an infinity only in a game that means them to.
+            Op::Call(_, args) if args.len() >= 2 => {
+                let code = self.int_k(args[0]).map(|(_, code)| code);
+                match code {
+                    Some(117 | 118 | 122 | 123) => of(args[1]),
+                    Some(6 | 7) if bits & 8 != 0 => of(args[1]),
+                    Some(35 | 36 | 46) if bits & 8 != 0 => args[1..].iter().all(|x| of(*x)),
+                    _ => false,
+                }
+            }
+            // 16: a phi of such values, taken as one around its own loop (a phi met again
+            // while its incoming values are asked counts as finite; incoming values not yet
+            // added, a back edge lowered later, are not asked).
+            Op::Phi(incoming) if bits & 16 != 0 => {
+                thread_local! {
+                    static ASKED: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+                }
+                if ASKED.with(|a| a.borrow().contains(&i)) {
+                    return true;
+                }
+                ASKED.with(|a| a.borrow_mut().push(i));
+                let all = incoming.iter().all(|x| of(x.0));
+                ASKED.with(|a| a.borrow_mut().retain(|&k| k != i));
+                all
+            }
+            _ => false,
+        }
+    }
+
     /// The constant `x` of the integer type `ty`, kept sign-extended as
     /// [`Module::i32`] and [`Module::bool`] keep theirs.
     fn k(&mut self, ty: Ty, bits: u32, x: u64) -> V {
@@ -5120,6 +5184,43 @@ mod tests {
             m.blocks[guarded].body.contains(&inst_id(moving)),
             "a row at the loop's index stays"
         );
+    }
+
+    #[test]
+    fn assumed_finite_follows_the_provenance_bits() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let ret = m.named_struct("dx.types.Read", vec![i32t; 4]);
+        let fty = m.func_ty(ret, vec![i32t; 3]);
+        let read = m.function("dx.op.read", fty, Some(Attr::ReadOnly), false);
+        let b = m.new_block();
+        let (k59, k60, k68) = (m.i32(59), m.i32(60), m.i32(68));
+        let handle = m.i32(0);
+        let index = m.i32(3);
+        let word = |m: &mut Module, code: V| {
+            let call = m.call(b, read, vec![code, handle, index]);
+            let bits = m.extract(b, call, 0);
+            m.cast(b, Cast::Bitcast, bits, f32t)
+        };
+        let cbuffer = word(&mut m, k59);
+        let texture = word(&mut m, k60);
+        let buffer = word(&mut m, k68);
+        assert!(m.assumed_finite(cbuffer, 1, 8), "a constant buffer row is finite with bit 1");
+        assert!(!m.assumed_finite(cbuffer, 0, 8), "no bits prove nothing");
+        assert!(m.assumed_finite(texture, 2, 8), "a texture read is finite with bit 2");
+        assert!(!m.assumed_finite(texture, 1, 8), "a texture read is not a constant row");
+        assert!(m.assumed_finite(buffer, 4, 8), "a buffer read is finite with bit 4");
+        let sum = m.bin(b, Bin::Add, cbuffer, cbuffer);
+        assert!(m.assumed_finite(sum, 1 | 8, 8), "a sum of finite rows is finite with bit 8");
+        assert!(!m.assumed_finite(sum, 1, 8), "without bit 8 a sum proves nothing");
+        let phi = m.phi(b, f32t);
+        m.set_phi(phi, vec![(cbuffer, 0)]);
+        assert!(
+            m.assumed_finite(phi, 1 | 16, 8),
+            "a loop's phi of a finite row is finite with bit 16"
+        );
+        assert!(!m.assumed_finite(phi, 1, 8), "without bit 16 a phi proves nothing");
     }
 
     #[test]

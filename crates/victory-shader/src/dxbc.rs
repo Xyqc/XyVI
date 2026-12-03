@@ -59,6 +59,8 @@ pub struct Part<'a> {
 #[derive(Debug, Clone)]
 pub struct Container<'a> {
     pub digest: [u8; 16],
+    /// The bytes parsed, up to the size the header declares.
+    pub raw: &'a [u8],
     pub version: (u16, u16),
     pub parts: Vec<Part<'a>>,
 }
@@ -103,6 +105,7 @@ impl<'a> Container<'a> {
         }
         Ok(Container {
             digest,
+            raw: data,
             version,
             parts,
         })
