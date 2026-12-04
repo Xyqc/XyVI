@@ -1025,9 +1025,9 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
 }
 
 /// [`lane_regions`]; with `group`, the wave-wide branches too ([`all_lane_blocks_of`]).
-/// With console waves meeting on their own ([`with_pair_meetings`]), a branch that closes a
-/// loop (the code leads back to it) is in its own region: a lane that left the loop does not
-/// run it again. (Not yet for the other programs: their translations stay as they were.)
+/// A branch that closes a loop (the code leads back to it) is in its own region: only the
+/// lanes still iterating run it again, so a cross-wave exchange there cannot wait for the
+/// waves that left.
 fn lane_regions_of(st: &Structured, group: bool) -> Option<Vec<(usize, Vec<bool>)>> {
     control_regions(st, !group)
 }
@@ -1045,9 +1045,17 @@ fn every_thread_blocks(st: &Structured) -> Option<Vec<bool>> {
     Some(all)
 }
 
+/// `VICTORY_LOOP_HEADER_REGIONS=0`: a branch that closes a loop is not its own region (the
+/// rule before 2026-12-04: exchanged only with the console waves meeting on their own).
+/// On (the default), a cross-wave exchange in a loop header cannot wait for the lanes that
+/// already left the loop.
+fn loop_header_regions() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOP_HEADER_REGIONS").is_none_or(|v| v != "0"))
+}
+
 /// Per-lane branch regions. `skip_wide` leaves out branches the wave takes together.
 fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<bool>)>> {
-    let loops = PAIR_MEETINGS.get();
     let n = st.exits.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, e) in st.exits.iter().enumerate() {
@@ -1094,11 +1102,14 @@ fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<b
         {
             continue; // a wave-wide or uniform branch: all lanes go the same way
         }
-        // blocks reachable from the lane branch that do not post-dominate it
+        // Blocks reachable from the lane branch that do not strictly post-dominate it
+        // (including `d` itself when a cycle returns to it: only the lanes still iterating
+        // run it again).
+        let strict = loop_header_regions() || PAIR_MEETINGS.get();
         let mut seen = vec![false; n];
         let mut stack: Vec<usize> = succ[d].clone();
         while let Some(b) = stack.pop() {
-            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 && !(loops && b == d) {
+            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 && (b != d || !strict) {
                 continue;
             }
             seen[b] = true;

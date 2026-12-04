@@ -311,11 +311,21 @@ impl Job {
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
-        job.staging.uploaded.store(true, Relaxed);
-        job.staging.dirty.store(false, Relaxed);
-        job.staging.note_held();
+        let staging = &job.staging;
+        {
+            let last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
+            // After `listed()` times out, a draw list can keep and refresh this
+            // staging buffer. It sets `once` false before refreshing under this
+            // lock. Only the original one-shot upload can still be marked clean.
+            if staging.once.load(Relaxed) {
+                staging.uploaded.store(true, Relaxed);
+                staging.dirty.store(false, Relaxed);
+                *staging.holds.lock().unwrap_or_else(|e| e.into_inner()) =
+                    last.hash.map(|hash| (staging.first, hash));
+            }
+        }
         job.copy.ahead.store(DONE, Relaxed);
-        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        BYTES.fetch_sub(staging.read as u64, Relaxed);
     }
     for job in &jobs {
         let us = job.asked.elapsed().as_micros() as u64;
@@ -442,6 +452,45 @@ mod tests {
             assert!(seen == expected.as_slice(), "level 0's blocks");
             back.Unmap(0, None);
         }
+    }
+
+    /// After `listed()` times out, a draw list can take the staging buffer over
+    /// and refresh it with newer texels. The upload-ahead's late completion must
+    /// not mark that newer refresh clean, uploaded or held.
+    #[test]
+    fn late_completion_keeps_a_newer_list_refresh() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Some(_host) = crate::host::host() else { return };
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays for the test.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(at, 0x1b, whole) };
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture).unwrap();
+        if !crate::pool::fresh(&copy.texture) {
+            return;
+        }
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
+        // The list kept the buffer after `listed()` timed out: it marks the
+        // buffer as no longer the one-shot upload's before refreshing it.
+        job.staging.once.store(false, Relaxed);
+        // SAFETY: the allocation above; newer texels for the list's refresh.
+        unsafe { std::ptr::write_bytes(at, 0xb7, whole) };
+        job.staging.refresh();
+        assert!(job.staging.dirty.load(Relaxed), "the list's refresh is dirty");
+        let held = *job.staging.holds.lock().unwrap_or_else(|e| e.into_inner());
+        finish(vec![job.clone()]);
+        assert_eq!(job.copy.ahead.load(Relaxed), DONE);
+        assert!(!job.staging.uploaded.load(Relaxed), "a newer list refresh must not be marked uploaded");
+        assert!(job.staging.dirty.load(Relaxed), "a newer list refresh must stay dirty");
+        assert_eq!(
+            *job.staging.holds.lock().unwrap_or_else(|e| e.into_inner()),
+            held,
+            "a newer list refresh must not be held by the one-shot's hash"
+        );
     }
 
     #[test]
