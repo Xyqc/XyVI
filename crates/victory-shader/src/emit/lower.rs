@@ -1692,14 +1692,18 @@ pub fn set_host_rdna(on: bool) {
 /// `VICTORY_LEGACY_FINITE`: the values a legacy multiply takes as numbers and no infinities
 /// ([`super::bitcode::opt::Module::assumed_finite`]): 1 constant buffer reads, 2 texture
 /// reads, 4 buffer reads, 8 sums, products, selects, minima and maxima of such values, 16 a
-/// loop's phi of them. Default 31 (all of them); `0` proves each one.
+/// loop's phi of them. Off by default (`0`): 31 was faster on an RTX 2080 Ti but a test on an
+/// RTX 5090 showed dark speckled blotches on roads at sunset that were gone with 0, so it
+/// stays opt-in until the value that is not finite is found. It only acts where the legacy
+/// products are guarded ([`host_rdna`]); other hosts must select
+/// [`super::rdna::LEGACY`] with `VICTORY_RDNA_FLOAT=2`.
 fn legacy_finite() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {
         std::env::var("VICTORY_LEGACY_FINITE")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(31)
+            .unwrap_or(0)
             & 31
     })
 }
@@ -1710,13 +1714,18 @@ thread_local! {
     pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-/// The bits of [`super::rdna`] that count on this host.
+/// The bits of [`super::rdna`] that count on this host: all of
+/// [`super::rdna_float`]'s on RDNA, the explicitly selected host-neutral ones
+/// ([`super::rdna::NEUTRAL`]) on every other.
 pub(super) fn host_rdna() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_RDNA.get() {
         return bits;
     }
-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+    super::rdna_bits_on(
+        HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed),
+        super::configured_rdna_float(),
+    )
 }
 
 /// The refusal of a first half of an interpolation whose result is read

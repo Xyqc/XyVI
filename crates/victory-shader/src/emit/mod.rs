@@ -460,21 +460,37 @@ pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
 /// written as the one host operation the driver makes the same instruction
 /// of, instead of spelled out in operations every host agrees on.
 /// `VICTORY_RDNA_FLOAT`: a set of [`rdna`]'s bits (decimal or `0x` hex); all
-/// of them when it is unset, `0` none. Nothing on other hosts.
+/// of them when it is unset on RDNA, `0` none. On other hosts only explicitly
+/// selected [`rdna::NEUTRAL`] bits count.
 ///
 /// Measured on an RX 7900 XTX (a frame of the yard, replayed turn by turn with
 /// and without): the title's dispatches and draws 18.4 -> 17.6 ms, 0.4 of it
 /// without [`rdna::LEGACY`]. Tried and worth nothing there: `v_mad_f32` as one
 /// multiply-add, a fast reciprocal, scalar buffer loads of four dwords at once,
-/// a wave size for every compute program (32, 64, the console's).
+/// a wave size for every compute program (32, 64, the console's). On an RTX
+/// 2080 Ti [`rdna::LEGACY`] alone (bit 2, explicitly selected) took 2.9 ms off
+/// the card's frame (51.6 -> 48.9 ms, upstream #304).
 ///
 /// Part of the translation: the shader cache keys on it ([`host_settings`]).
 pub fn rdna_float() -> u32 {
-    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *BITS.get_or_init(|| {
-        let value = std::env::var("VICTORY_RDNA_FLOAT").ok();
-        parse_set(value.as_deref(), rdna::ALL, rdna::ALL)
-    })
+    configured_rdna_float().unwrap_or(rdna::ALL) & rdna::ALL
+}
+
+/// [`rdna_float`] as the user set it, `None` when the switch is unset or
+/// unreadable (then RDNA hosts get all bits and other hosts none).
+fn configured_rdna_float() -> Option<u32> {
+    static BITS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| std::env::var("VICTORY_RDNA_FLOAT").ok().as_deref().and_then(parse_mask))
+}
+
+/// The [`rdna`] bits that count on a host that is (`rdna`) or is not RDNA,
+/// from the switch's [`configured_rdna_float`]. Pure, for testing.
+fn rdna_bits_on(rdna: bool, configured: Option<u32>) -> u32 {
+    if rdna {
+        configured.unwrap_or(rdna::ALL) & rdna::ALL
+    } else {
+        configured.unwrap_or(0) & rdna::NEUTRAL
+    }
 }
 
 /// The bits of [`rdna_float`].
@@ -492,18 +508,26 @@ pub mod rdna {
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
     pub const ALL: u32 = 15;
+    /// The bits other hosts can opt into: [`LEGACY`]'s product is 0 exactly
+    /// where one factor is 0, as D3D9 asks, but a zero may carry the other
+    /// sign, so it stays off there unless selected.
+    pub const NEUTRAL: u32 = LEGACY;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
 /// testing.
 fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
-    let parsed = value
-        .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => v.parse().ok(),
-        });
-    parsed.map_or(unset, |n| n & all)
+    value.and_then(parse_mask).map_or(unset, |n| n & all)
+}
+
+/// A switch's number (decimal or `0x` hex), `None` when unreadable. Pure, for
+/// testing.
+fn parse_mask(value: &str) -> Option<u32> {
+    let value = value.trim();
+    match value.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => value.parse().ok(),
+    }
 }
 
 /// Every `VICTORY_*` switch the translator's sources name (`build.rs`,
@@ -1733,6 +1757,36 @@ mod tests {
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
+
+    /// The switch on a card that is not RDNA: nothing unless the legacy
+    /// product bit is selected, and only it then.
+    #[test]
+    fn host_neutral_legacy_products_are_opt_in_off_rdna() {
+        use super::rdna::{ALL, LEGACY, MAX_MIN, NEUTRAL};
+        use super::rdna_bits_on;
+        assert_eq!(rdna_bits_on(true, None), ALL);
+        assert_eq!(rdna_bits_on(true, Some(LEGACY)), LEGACY);
+        assert_eq!(rdna_bits_on(false, None), 0);
+        assert_eq!(rdna_bits_on(false, Some(0)), 0);
+        assert_eq!(rdna_bits_on(false, Some(MAX_MIN)), 0);
+        assert_eq!(rdna_bits_on(false, Some(ALL)), NEUTRAL);
+        assert_eq!(NEUTRAL, LEGACY);
+    }
+
+    /// A switch's number comes in decimal or hex; anything else is unreadable.
+    #[test]
+    fn masks_parse_decimal_and_hex() {
+        use super::{parse_mask, parse_set};
+        assert_eq!(parse_mask(" 15 "), Some(15));
+        assert_eq!(parse_mask("0x0f"), Some(15));
+        assert_eq!(parse_mask("0"), Some(0));
+        assert_eq!(parse_mask(""), None);
+        assert_eq!(parse_mask("off"), None);
+        assert_eq!(parse_set(None, 15, 15), 15);
+        assert_eq!(parse_set(Some("2"), 15, 15), 2);
+        assert_eq!(parse_set(Some("0x0f"), 15, 15), 15);
+        assert_eq!(parse_set(Some(""), 15, 15), 15);
+    }
 
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.
