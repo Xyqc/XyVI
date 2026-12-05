@@ -241,6 +241,15 @@ pub fn helper_own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_OWN").is_none_or(|v| v != "0"))
 }
 
+/// Whether a pixel program's guarded quad read (`lower.rs` `quad_read_guarded`) takes a helper
+/// lane of the quad as present, as the console's whole-quad mode has it in EXEC
+/// (`VICTORY_QUAD_HELPERS=0`: only the lanes `waveActiveBallot` names, which leaves helpers out).
+/// Part of the translation: the shader cache keys on it.
+pub fn quad_helpers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_HELPERS").is_none_or(|v| v != "0"))
+}
+
 /// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: the
 /// depth and stencil tests (and the depth write) run before the program, as
 /// HLSL's `[earlydepthstencil]` asks.

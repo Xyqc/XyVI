@@ -6772,6 +6772,23 @@ impl<'a> Lower<'a> {
         let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
         let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
         let ok = self.lane_bit_of(c, src, lo, hi);
+        if !super::quad_helpers() {
+            return self.s.m.select(c, ok, r, x);
+        }
+        // The ballot leaves helper lanes out, the console's whole-quad mode has them in EXEC:
+        // a helper neighbour read as missing gave this lane its own value, so a cross product of
+        // the quad's differences came out zero and rsqrt(0) times 0 made NaN along every water
+        // tile's diagonal (upstream #466). A helper source counts as present, told by a quad
+        // read of its own `isHelperLane` (`VICTORY_QUAD_HELPERS=0`: the ballot only).
+        let helper = self.helper_lane();
+        let c = self.cur;
+        let (one, zero) = (self.s.m.i32(1), self.s.m.i32(0));
+        let helper_i32 = self.s.m.select(c, helper, one, zero);
+        let src_helper = self.quad_pick(helper_i32, pick);
+        let c = self.cur;
+        let src_helper = self.s.m.cmp(c, pred::NE, src_helper, zero);
+        let yes = self.s.m.bool(true);
+        let ok = self.s.m.select(c, ok, yes, src_helper);
         self.s.m.select(c, ok, r, x)
     }
 
