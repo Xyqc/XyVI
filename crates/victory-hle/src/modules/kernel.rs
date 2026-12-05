@@ -429,13 +429,57 @@ fn title_priority(asked: i32) -> i32 {
     }
 }
 
+/// `VICTORY_TITLE_PRIORITY_MAX=n` (-1 to 2, off by default): every title
+/// thread held at `n` at most for the whole run, but for "time critical" (the
+/// title's audio thread), which is kept. Ten of the title's job threads ask
+/// for "highest" and spin while they wait; above the submitting thread and
+/// its helpers ("above normal") they take their processors from them (the
+/// submitting thread was ready but not running 10 % of its time; with `n = 0`
+/// the frame went from 52.6 to 48.1 ms on a fixed bench, upstream #199).
+fn priority_max() -> Option<i32> {
+    static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = std::env::var("VICTORY_TITLE_PRIORITY_MAX").ok();
+        let max = priority_max_from(max.as_deref());
+        if let Some(n) = max {
+            tracing::info!(n, "the title's thread priorities are capped (VICTORY_TITLE_PRIORITY_MAX), time critical kept");
+        }
+        max
+    })
+}
+
+/// [`priority_max`] from its setting: a number held between -1 and 2, else
+/// none (off). Pure, for testing.
+fn priority_max_from(set: Option<&str>) -> Option<i32> {
+    set.and_then(|v| v.trim().parse::<i32>().ok()).map(|n| n.clamp(-1, 2))
+}
+
+/// `given` held at `max` at most, "time critical" kept ([`priority_max`]).
+fn held_at(given: i32, max: Option<i32>) -> i32 {
+    const TIME_CRITICAL: i32 = 15;
+    match max {
+        Some(max) if given != TIME_CRITICAL => given.min(max),
+        _ => given,
+    }
+}
+
 /// [`title_priority`].
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ASKED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
     let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
-    let priority = if as_set { priority } else { title_priority(priority) };
+    let mapped = if as_set { priority } else { title_priority(priority) };
+    let given = held_at(mapped, priority_max());
+    // Each value the title asks for is logged once, with what it got, so a
+    // measured run shows whether a cap changed anything.
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    if !asked.contains(&priority) {
+        asked.push(priority);
+        tracing::info!(asked = priority, mapped, given, "a title thread asks for this priority (logged once per value)");
+    }
+    drop(asked);
     // SAFETY: the title passes a thread handle.
-    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
+    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, given) }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -703,6 +747,36 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// The optional cap holds every priority at most, but for time critical.
+    #[test]
+    fn a_priority_cap_keeps_time_critical() {
+        assert_eq!(held_at(15, Some(0)), 15);
+        assert_eq!(held_at(2, Some(0)), 0);
+        assert_eq!(held_at(1, Some(0)), 0);
+        assert_eq!(held_at(0, Some(0)), 0);
+        assert_eq!(held_at(-1, Some(0)), -1);
+        assert_eq!(held_at(2, Some(1)), 1);
+        assert_eq!(held_at(1, Some(1)), 1);
+        assert_eq!(held_at(-2, Some(1)), -2);
+        assert_eq!(held_at(2, Some(-1)), -1);
+        assert_eq!(held_at(2, None), 2);
+        assert_eq!(held_at(15, None), 15);
+    }
+
+    /// The cap setting is a number between -1 and 2; anything else is off.
+    #[test]
+    fn the_priority_cap_setting_is_clamped() {
+        assert_eq!(priority_max_from(Some("0")), Some(0));
+        assert_eq!(priority_max_from(Some(" 1 ")), Some(1));
+        assert_eq!(priority_max_from(Some("2")), Some(2));
+        assert_eq!(priority_max_from(Some("100")), Some(2));
+        assert_eq!(priority_max_from(Some("-100")), Some(-1));
+        assert_eq!(priority_max_from(Some("")), None);
+        assert_eq!(priority_max_from(Some("off")), None);
+        assert_eq!(priority_max_from(Some("nan")), None);
+        assert_eq!(priority_max_from(None), None);
     }
 
     #[test]
