@@ -51,6 +51,8 @@ enum Val {
 
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
+    #[cfg(test)]
+    pub image_store_types: [bool; 2],
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -3411,6 +3413,9 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        #[cfg(test)]
+        let image_store_types = ["dx.op.textureStore.i32", "dx.op.textureStore.f32"]
+            .map(|name| self.s.m.has_function(name));
         if let Some(what) = self.meet_refuse {
             return Err(Stop::Fail(ShaderError::Unsupported { offset: 0, what }));
         }
@@ -3438,6 +3443,8 @@ impl<'a> Lower<'a> {
             half_meets: self.half_meet_count,
             #[cfg(test)]
             group_sync_blocks: self.group_sync_blocks,
+            #[cfg(test)]
+            image_store_types,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -6928,6 +6935,53 @@ impl<'a> Lower<'a> {
             117,
             &[x, lane],
         )
+    }
+
+    /// Marks the incoming edges that write a packed texel.
+    fn packed_store_edge(&mut self, inst: &Inst, reg: u8, view: &Source) -> Option<V> {
+        let Source::Phi { block, .. } = view else { return None };
+        let p = self.x.p;
+        let writer = |v: Value| {
+            p.blocks[*self.def_block.get(&v)?].insts.iter().find(|i| i.writes.iter().any(|w| w.1 == v))
+        };
+        let source = |mut v: Value| {
+            for _ in 0..8 {
+                let Some(w) = writer(v) else { break };
+                let Fields::Valu(f) = &w.fields else { break };
+                let from = match (w.name(), f.src.first()) {
+                    ("v_mov_b32", Some(&Operand::Vector { reg, .. })) => Reg::V(reg),
+                    ("v_mov_b32", Some(&Operand::Scalar { code, .. })) => Reg::S(code),
+                    _ => break,
+                };
+                let Some(next) = w.read(from) else { break };
+                v = next;
+            }
+            v
+        };
+        let phi = |channel: u8| {
+            let v = source(inst.read(Reg::V(reg + channel))?);
+            let &(owner, index) = self.phi_at.get(&v)?;
+            (owner == *block).then(|| &p.blocks[owner].phis[index])
+        };
+        let phis = [phi(0)?, phi(1)?, phi(2)?, phi(3)?];
+        let mut incoming = Vec::new();
+        for (index, &pred) in p.blocks[*block].preds.iter().enumerate() {
+            if self.block[pred].is_some() {
+                let edge = self.edges.get(&(pred, *block)).copied().or(self.tail[pred])?;
+                let [a, b, c, d] = phis.map(|phi| source(phi.args[index]));
+                let packed = a == b && a == c && a == d && writer(a).is_some_and(|w| matches!(w.name(),
+                    "v_or_b32" | "v_or3_b32" | "v_lshl_or_b32" | "v_and_or_b32" |
+                    "v_bfi_b32" | "v_perm_b32" | "v_alignbit_b32" | "s_or_b32"));
+                incoming.push((packed, edge));
+            }
+        }
+        if !incoming.iter().any(|&(packed, _)| packed) || incoming.iter().all(|&(packed, _)| packed) {
+            return None;
+        }
+        let tag = self.s.m.phi(self.block[*block]?, self.s.t.i1);
+        let incoming = incoming.into_iter().map(|(packed, edge)| (self.s.m.bool(packed), edge)).collect();
+        self.s.m.set_phi(tag, incoming);
+        Some(tag)
     }
 
     /// The float value of a register value.
@@ -13478,6 +13532,22 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 return Ok(());
             }
+            let mut float_guard = guard;
+            if !*d16 && let Some(packed) = self.packed_store_edge(inst, reg, src) {
+                let word = self.i32_of(inst.read(Reg::V(reg)).ok_or("image store data")?)?;
+                let h = self.handle(site, src, false, (props.0, 0x405))?;
+                let yes = self.s.m.bool(true);
+                let float = self.s.m.bin(self.cur, Bin::Xor, packed, yes);
+                float_guard = Some(guard.map_or(float, |g| self.s.m.bin(self.cur, Bin::And, g, float)));
+                let integer = guard.map_or(packed, |g| self.s.m.bin(self.cur, Bin::And, g, packed));
+                let at = self.begin_guarded(Some(integer));
+                let mut args = vec![h];
+                args.extend_from_slice(&cs);
+                args.extend([word; 4]);
+                args.push(self.s.m.i8(0xF));
+                self.s.op(self.cur, "textureStore.i32", Attr::NoUnwind, self.s.t.void, 67, &args);
+                self.end_guarded(at, &[]);
+            }
             let mut vals = Vec::new();
             for k in 0..4u8 {
                 // d16: two f16 channels per VGPR, low half first.
@@ -13501,7 +13571,7 @@ impl<'a> Lower<'a> {
                 *v = self.scrub_nan(*v);
             }
             let h = self.handle(site, src, false, props)?;
-            let at = self.begin_guarded(guard);
+            let at = self.begin_guarded(float_guard);
             let mut args = vec![h];
             args.extend(cs);
             args.extend(vals);
@@ -15374,6 +15444,10 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
     })
 }
 
+
+#[cfg(test)]
+#[path = "packed_store_tests.rs"]
+mod packed_store_tests;
 
 #[cfg(test)]
 mod tests;

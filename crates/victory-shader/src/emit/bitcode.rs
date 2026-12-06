@@ -233,6 +233,11 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    #[cfg(test)]
+    pub fn has_function(&self, name: &str) -> bool {
+        self.func_ids.contains_key(name)
+    }
+
     /// Remap mesh signature IDs after linking and erase stores to unconsumed outputs.
     pub(super) fn link_signature_ops(
         &mut self,
