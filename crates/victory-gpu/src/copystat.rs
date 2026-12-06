@@ -538,34 +538,6 @@ mod own_tests {
     }
 }
 
-/// The process's memory in bytes: in physical memory, and committed
-/// (private bytes).
-pub(crate) fn process_memory() -> (u64, u64) {
-    use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut c = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
-}
-
-/// The PC's memory in bytes: physical memory free, and what is left to
-/// commit.
-fn system_memory() -> (u64, u64) {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    unsafe { GlobalMemoryStatusEx(&mut m) };
-    (m.ullAvailPhys, m.ullAvailPageFile)
-}
-
 /// Whether the address space is walked for the memory map line
 /// ([`log_memory_map`]). On by default (this module is in diagnostics
 /// builds only); `VICTORY_MEMORY_MAP=0` leaves the walk out.
@@ -765,8 +737,8 @@ fn log_memory_map() {
 pub(crate) fn log_memory() {
     use std::sync::atomic::Ordering::Relaxed;
     let mb = |v: u64| v as f64 / (1 << 20) as f64;
-    let (working, private) = process_memory();
-    let (free, left) = system_memory();
+    let (working, private) = crate::memstat::process_memory();
+    let (free, left) = crate::memstat::system_memory();
     let copies = crate::shadow::memory();
     let staged = crate::texture::memory();
     let textures = [0, 1].map(|i| crate::resource::HOST_TEXTURES[i].load(Relaxed));
@@ -1071,17 +1043,6 @@ fn thread_times() -> (u64, u64) {
     (micros(user), micros(kernel))
 }
 
-/// The process's processor time so far (user, kernel), in microseconds.
-fn process_times() -> (u64, u64) {
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
-    // SAFETY: our own process and four valid out pointers.
-    unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
-    (micros(user), micros(kernel))
-}
-
 fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
     let at = match all.iter().position(|s| s.0 == id) {
         Some(at) => at,
@@ -1297,7 +1258,7 @@ pub(crate) fn log(frames: f64) {
     // processor time of the whole process, and what each submitting and
     // recording thread did.
     static CPU: Mutex<(u64, u64)> = Mutex::new((0, 0));
-    let (user, kernel) = process_times();
+    let (user, kernel) = crate::memstat::process_times();
     let (user, kernel) = {
         let mut last = CPU.lock().unwrap_or_else(|e| e.into_inner());
         let spent = (user.saturating_sub(last.0), kernel.saturating_sub(last.1));

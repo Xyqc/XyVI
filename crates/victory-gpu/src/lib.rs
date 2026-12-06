@@ -96,6 +96,8 @@ mod sampled;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]
+mod memstat;
+#[cfg(windows)]
 mod memory;
 #[cfg(windows)]
 mod shadow;

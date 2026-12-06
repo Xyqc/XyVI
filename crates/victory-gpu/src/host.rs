@@ -11191,6 +11191,11 @@ impl Meter {
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
             crate::tiles::status();
+            // VRAM, RAM and processor time while playing: the release build
+            // had no memory line at all (the census is diagnostics-only), so
+            // a gameplay log could not say whether the card or the PC was
+            // the wall. One query of DXGI, the process and the system.
+            crate::memstat::log_memory_short();
             {
                 let [queued, due, away, partly, oldest, again] =
                     [0, 1, 2, 3, 4, 5].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
