@@ -398,6 +398,22 @@ pub(crate) const BAKE_PIXEL_SHADERS: [&str; 7] = [
     "fcee612943c008e0",
 ];
 
+/// One-time environment BRDF / area-light / hair-phase LUT integration
+/// programs (from larp #335). They run once while a scene's lighting is set
+/// up, and if their draw is dropped while the pipeline is being made their
+/// targets stay zeroed (black skin, crushed interiors). They are prepared
+/// early like [`BAKE_PIXEL_SHADERS`], but are not bakes for draw routing:
+/// [`is_bake_draw`] flushes texture stand-ins before a bake, which a LUT
+/// integration does not need.
+pub(crate) const ONE_TIME_PIXEL_SHADERS: [&str; 6] = [
+    "a467d848ace5810d",
+    "8992ac65c3b6b5eb",
+    "f9b6e2728e0628b0",
+    "1b86ffadd1d70850",
+    "8919e24c5ce2816a",
+    "2a0d503ba0532798",
+];
+
 /// Geometry stages shared by every ped texture compositor / decoration bake
 /// permutation (`vertex 089d6271be6650ef` fullscreen-triangle ped baker and
 /// `mesh d4111a6e6ea49d91` decoration projection mesh), catching pixel-shader

@@ -55,6 +55,13 @@ pub(crate) struct Pending {
     /// What draws have waited for it as a pass over the screen, over all
     /// frames (microseconds; the budget once in all, [`wait`]).
     screen_waited_us: AtomicU64,
+    /// A draw lost this pipeline once to the frame's budget: the next ask
+    /// waits for it in full (`VICTORY_PIPELINE_WAIT_ONCE`), so a one-time
+    /// draw cannot be lost for ever.
+    dropped_once: AtomicBool,
+    /// The one full wait [`dropped_once`] earns has been spent: a pipeline
+    /// still unmade after [`once_budget`] is not held for 10 s again.
+    full_waited: AtomicBool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -277,6 +284,7 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
                 | "369cbe906ea72764"
                 | HEAD_BLEND_SHAPE_MAP
         ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
+            || crate::draw::ONE_TIME_PIXEL_SHADERS.contains(&s.hash.as_str())
     })
 }
 
@@ -320,6 +328,8 @@ impl Pending {
             was_slow: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
             screen_waited_us: AtomicU64::new(0),
+            dropped_once: AtomicBool::new(false),
+            full_waited: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -418,6 +428,21 @@ fn screen_budget() -> Duration {
     })
 }
 
+/// The longest a pipeline that already lost a draw to a frame's budget is
+/// waited for on its next ask (`VICTORY_PIPELINE_WAIT_ONCE`, [`wait_once`]):
+/// 10 s, below the title's 30 s watchdog. `VICTORY_PIPELINE_WAIT_ONCE_MS=0`:
+/// never wait for it in full.
+fn once_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_PIPELINE_WAIT_ONCE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(10_000);
+        Duration::from_millis(millis)
+    })
+}
+
 /// Whether passes over the screen go before the others.
 fn screens_first() -> bool {
     !screen_budget().is_zero()
@@ -461,8 +486,24 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             let began = Instant::now();
             p.make();
             compute_spent(frame, began.elapsed());
+        } else if wait_once()
+            && p.graphics.is_some()
+            && !p.full_waited.load(Ordering::Relaxed)
+            && p.dropped_once.swap(false, Ordering::Relaxed)
+        {
+            // This pipeline already lost a draw to a frame's budget once:
+            // wait for it in full, once, so a one-time pass is not lost for
+            // ever (#335). A later ask that still finds it unmade goes back
+            // to the frame's budget, and the full wait is not held again.
+            p.full_waited.store(true, Ordering::Relaxed);
+            wait_until_made(p, frame);
         } else {
-            wait(p, crate::frame::current());
+            let budget = wait_budget();
+            wait(p, frame);
+            if wait_once() && p.graphics.is_some() && !budget.is_zero() && p.made.get().is_none() {
+                // It lost this draw to the budget: the next one waits in full.
+                p.dropped_once.store(true, Ordering::Relaxed);
+            }
         }
     }
     p.made.get()?.as_ref()
@@ -583,6 +624,18 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+/// Whether a graphics pipeline that lost a draw to a frame's budget is
+/// waited for in full on its next ask (`VICTORY_PIPELINE_WAIT_ONCE`): a
+/// one-time pass whose pipeline was not made in time (a LUT integration, a
+/// decoration bake) is then not lost for ever, its target left zeroed.
+/// Compute pipelines keep their own wait ([`compute_waits_most`]).
+/// On by default since the larp #335 review; `VICTORY_PIPELINE_WAIT_ONCE=0`:
+/// within the budget every time, as before.
+fn wait_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_ONCE").is_none_or(|v| v != "0"))
+}
+
 /// `VICTORY_SCREEN_WAIT_EVERY_FRAME=1`: a pass over the screen is waited for
 /// up to the screen's budget in every frame that draws it, for as long as it
 /// is not made, as before. Off by default ([`wait`]).
@@ -687,6 +740,42 @@ fn wait(p: &Pending, frame: u64) {
             }
         }
     }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(
+        crate::copystat::C::PipelineWaitUs,
+        started.elapsed().as_micros() as u64,
+    );
+}
+
+/// Waits for `p` until it is made, up to [`once_budget`], with no frame
+/// budget: for a pipeline that already lost a draw to the budget once
+/// ([`wait_once`]). The title's watchdog is not fed here, so the cap stays
+/// below its 30 s.
+fn wait_until_made(p: &Pending, frame: u64) {
+    let cap = once_budget();
+    if cap.is_zero() {
+        return;
+    }
+    let started = Instant::now();
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while p.made.get().is_none() {
+        let rest = cap.saturating_sub(started.elapsed());
+        if rest.is_zero() {
+            break;
+        }
+        let _span = crate::timeline::span("wait for a pipeline dropped once");
+        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    drop(held);
+    let waited = started.elapsed().min(cap);
+    tracing::info!(
+        ms = waited.as_millis() as u64,
+        frame,
+        made = p.made.get().is_some(),
+        shaders = ?p.shaders,
+        "a pipeline that lost a draw to the budget once was waited for in full (VICTORY_PIPELINE_WAIT_ONCE=0: as other draws)"
+    );
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(
         crate::copystat::C::PipelineWaitUs,
@@ -1024,6 +1113,33 @@ mod tests {
         assert_eq!(p.screen_waited_us.load(Ordering::Relaxed), u64::try_from(screen.as_micros()).unwrap());
     }
 
+    /// A pipeline that lost a draw to the budget is waited for in full on
+    /// its next ask ([`wait_until_made`]), and that wait ends as soon as the
+    /// worker makes it.
+    #[test]
+    fn a_pipeline_dropped_once_is_waited_for_until_it_is_made() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let worker = p.clone();
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let ready = start.clone();
+        let maker = std::thread::spawn(move || {
+            ready.wait();
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = worker.made.set(None);
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+        });
+        start.wait();
+        let began = Instant::now();
+        wait_until_made(&p, 1);
+        let took = began.elapsed();
+        maker.join().expect("the maker should finish");
+        assert!(p.made.get().is_some(), "the full wait returns once the pipeline is made");
+        assert!(took >= Duration::from_millis(120), "it waits beyond the frame's budget: {took:?}");
+        assert!(took < Duration::from_secs(2), "and no longer than the maker takes: {took:?}");
+    }
+
     /// A pipeline left out on purpose (a ray-tracing resolve without the structure builder)
     /// is never queued, so never made: it is counted as left out, and named so, not as
     /// "being made" (some 630 indirect dispatches a frame were, in every gameplay frame).
@@ -1068,6 +1184,8 @@ mod tests {
         };
         let head = Pending::new(vec![shader(HEAD_BLEND_SHAPE_MAP)], None);
         assert!(head.scene_input && head.screen, "made at creation, with the screen passes' budget");
+        let lut = Pending::new(vec![shader("a467d848ace5810d")], None);
+        assert!(lut.scene_input && lut.screen, "a one-time LUT integration is prepared early");
         let other = Pending::new(vec![shader("0123456789abcdef")], None);
         assert!(!other.scene_input && !other.screen);
     }
