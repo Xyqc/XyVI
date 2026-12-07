@@ -51,10 +51,84 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// again. Emulated, each pass of such a wait loop is two trips into Windows and back, through
 /// every vectored handler, and no lighter a wait for it: the emulation does no more than
 /// `pause` either, and the loop looks at its value again after it. On by default;
-/// `VICTORY_PATCH_WAITS=0` emulates each time, as before.
+/// `VICTORY_PATCH_WAITS=0` emulates each time, as before. Where a timed `mwaitx` form is
+/// recognized, [`patch_mwaitx_tpause`] waits with `tpause` instead of this `pause`.
 fn patches_waits() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_WAITS").is_none_or(|v| v != "0"))
+}
+
+/// Whether an `mwaitx` with `mov ecx, imm32; xor eax, eax` before it is replaced the first time
+/// it faults by a jump to a `tpause` wait ([`tpause_stub`]), where the processor has WAITPKG
+/// (Intel since Alder Lake and Tremont): on by default there, `VICTORY_WAIT_TPAUSE=0` keeps the
+/// plain `pause` of [`wait_patch`]. The console's `mwaitx` sleeps until its line is written or
+/// its timer (EBX) runs out; replaced by `pause`, the title's fence wait (`monitorx`, `mwaitx`
+/// for 100 us, `Sleep(0)`, again) went round at about a microsecond a pass, its thread 0.6 of a
+/// core with 39% of that in the kernel (i7-13700K, Darner, 2026-12-04). `tpause` does not wake
+/// on the write, so the wait is the title's timer cut to [`TPAUSE_MOST`].
+fn tpause_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        // (Leaf 7 is there on every processor this runs on: it needs AVX2.)
+        let waitpkg = std::arch::x86_64::__cpuid_count(7, 0).ecx & 1 << 5 != 0;
+        waitpkg && std::env::var_os("VICTORY_WAIT_TPAUSE").is_none_or(|v| v != "0")
+    })
+}
+
+/// The longest `tpause` in place of an `mwaitx`, in TSC cycles: about 10 us at 3 to 4 GHz,
+/// the most a write to the line waited for can be seen late.
+const TPAUSE_MOST: u32 = 32 << 10;
+
+/// The `mov ecx, imm; xor eax, eax; mwaitx` that ends at `back`, as a `tpause` until the
+/// timer in EBX (when `imm` asks for it, bit 1) or [`TPAUSE_MOST`] cycles, the shorter,
+/// written at `stub`; then ECX, EAX and the flags as the original leaves them, and back.
+fn tpause_stub(back: usize, imm: u32, stub: usize) -> Option<Vec<u8>> {
+    let most = TPAUSE_MOST.to_le_bytes();
+    let mut code = vec![0x52, 0x0f, 0x31]; // push rdx; rdtsc
+    if imm & 2 != 0 {
+        code.extend([0x89, 0xd9, 0x81, 0xf9]); // mov ecx, ebx; cmp ecx, most
+        code.extend(most);
+        code.extend([0x76, 0x05]); // jbe past the next
+    }
+    code.push(0xb9); // mov ecx, most
+    code.extend(most);
+    code.extend([0x01, 0xc8, 0x83, 0xd2, 0x00]); // add eax, ecx; adc edx, 0: the deadline
+    code.extend([0xb9, 1, 0, 0, 0]); // mov ecx, 1: the lighter, quicker to wake state (C0.1)
+    code.extend([0x66, 0x0f, 0xae, 0xf1]); // tpause ecx
+    code.push(0x5a); // pop rdx
+    code.push(0xb9); // mov ecx, imm
+    code.extend(imm.to_le_bytes());
+    code.extend([0x31, 0xc0]); // xor eax, eax
+    code.extend(jump(stub + code.len(), back)?);
+    Some(code)
+}
+
+/// Replaces the `mov ecx, imm32` before the `mwaitx` at `at` (with `xor eax, eax` between) by
+/// a jump to its [`tpause_stub`]: whether it did. The `xor` and the `mwaitx` stay as they were,
+/// for a thread already past the jump.
+///
+/// # Safety
+/// `at` is in the title's code, which stays mapped, and an `mwaitx` faulted there.
+unsafe fn patch_mwaitx_tpause(at: usize) -> bool {
+    let Some(start) = at.checked_sub(7) else { return false };
+    if !tpause_waits() || (start & 15) + 5 > 16 || !readable(start, 7) {
+        return false;
+    }
+    let mut before = [0u8; 7];
+    // SAFETY: readable, asked above.
+    unsafe { std::ptr::copy_nonoverlapping(start as *const u8, before.as_mut_ptr(), 7) };
+    let [0xb9, a, b, c, d, 0x31 | 0x33, 0xc0] = before else { return false };
+    let Some(stub) = put_stub(start, |stub| tpause_stub(at + 3, u32::from_le_bytes([a, b, c, d]), stub)) else {
+        return false;
+    };
+    let Some(jump) = jump(start, stub) else { return false };
+    // SAFETY: the title's code; the stub does what the five bytes and the two after them do,
+    // with a wait for `mwaitx`, and is written.
+    let done = unsafe { patch(start, [before[0], before[1], before[2], before[3], before[4]], jump) };
+    if done {
+        tracing::info!(at = format_args!("{at:#x}"), "an mwaitx waits with tpause now (VICTORY_WAIT_TPAUSE=0: pause)");
+    }
+    done
 }
 
 /// What replaces the 3 bytes of a wait instruction.
@@ -126,6 +200,41 @@ pub(crate) fn near(at: usize) -> Option<usize> {
         let got = unsafe { VirtualAlloc(place as *const _, STUBS_LEN, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as usize;
         (got != 0).then_some(got)
     })
+}
+
+/// Makes written code at `at` visible to instruction fetch.
+fn flush_code(at: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: a cache flush for the current process; the address is not a Rust reference.
+    unsafe { FlushInstructionCache(GetCurrentProcess(), at as *const _, len) != 0 }
+}
+
+/// Writes the stub `body` builds for its address into a [`STUBS`] region within reach of a
+/// `jmp rel32` at `at` (a new region when none is): where it is.
+fn put_stub(at: usize, body: impl FnOnce(usize) -> Option<Vec<u8>>) -> Option<usize> {
+    let reach = |place: usize| jump(at, place).is_some() && jump(at, place + STUBS_LEN).is_some();
+    let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+    let room = match stubs.iter().position(|&(place, used)| reach(place) && used + 256 <= STUBS_LEN) {
+        Some(i) => i,
+        None => {
+            stubs.push((near(at)?, 0));
+            stubs.len() - 1
+        }
+    };
+    let (place, used) = &mut stubs[room];
+    let stub = *place + *used;
+    let body = body(stub)?;
+    if *used + body.len() > STUBS_LEN {
+        return None;
+    }
+    // SAFETY: inside the memory made for it, which nothing runs yet.
+    unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len()) };
+    if !flush_code(stub, body.len()) {
+        return None;
+    }
+    *used += body.len().next_multiple_of(16);
+    Some(stub)
 }
 
 /// Replaces the `clzero` loop at `at`, whose 12 bytes are `code`: whether it did.
@@ -438,6 +547,8 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             // Without a prefix, so 3 bytes: replaced, the next pass does not fault.
             if len == 3
                 && patches_waits()
+                // SAFETY: an `mwaitx` just faulted at `rip`, in the title's code.
+                && !(what == ConsoleOnly::Mwaitx && unsafe { patch_mwaitx_tpause(rip) })
                 && let Some(new) = wait_patch(what)
                 // SAFETY: the title's code, where the instruction just faulted; both
                 // replacements are waits that wait for nothing, as the emulation is.
@@ -615,6 +726,42 @@ mod tests {
             let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
             VirtualQuery(page.cast(), &mut m, size_of_val(&m));
             assert_eq!(m.Protect, PAGE_EXECUTE_READ);
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    /// `mov ecx, 2; xor eax, eax; mwaitx; mov eax, ecx; ret`, as the title's fence wait has it:
+    /// with WAITPKG the `mov` becomes a jump to a `tpause` stub, else the `mwaitx` a `pause`;
+    /// either way it runs, and ECX comes out 2.
+    #[test]
+    fn a_timed_mwaitx_becomes_a_tpause() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        // SAFETY: memory of our own, read, written and run within its page.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+            assert!(!page.is_null());
+            let code = [0xb9, 2, 0, 0, 0, 0x31, 0xc0, 0x0f, 0x01, 0xfb, 0x89, 0xc8, 0xc3];
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page.add(16), code.len());
+            let mut old = 0;
+            assert_ne!(VirtualProtect(page.cast(), 4096, PAGE_EXECUTE_READ, &mut old), 0);
+            let mut context: CONTEXT = std::mem::zeroed();
+            context.Rip = page as u64 + 23;
+            assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
+            assert_eq!(context.Rip, page as u64 + 26);
+            let now = std::slice::from_raw_parts(page.add(16), code.len());
+            if tpause_waits() {
+                assert_eq!(now[0], 0xe9, "the mov is a jump to the stub");
+                assert_eq!(now[5..], code[5..], "the rest as it was");
+            } else if patches_waits() {
+                assert_eq!(now[7..10], [0xf3, 0x90, 0x90]);
+            }
+            if patches_waits() {
+                // (The page is read-only: the stub was written elsewhere, within a jump's reach.)
+                let run: extern "system" fn() -> u32 = std::mem::transmute(page.add(16));
+                assert_eq!(run(), 2);
+            }
             VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
     }
