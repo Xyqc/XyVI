@@ -62,19 +62,28 @@ fn key(name: &str) -> Option<u8> {
         "UP" => 38,
         "RIGHT" => 39,
         "DOWN" => 40,
+        // Sided modifiers, so a binding can tell the left from the right one.
+        "LSHIFT" => 0xA0,
+        "RSHIFT" => 0xA1,
+        "LCTRL" | "LCONTROL" => 0xA2,
+        "RCTRL" | "RCONTROL" => 0xA3,
+        "LALT" | "LMENU" => 0xA4,
+        "RALT" | "RMENU" => 0xA5,
         _ => return None,
     })
 }
 
 fn parse(file: &str) -> Result<Bindings, String> {
+    // Notepad saves UTF-8 with a BOM: the first key name would fail without this.
+    let file = file.strip_prefix('\u{feff}').unwrap_or(file);
     let mut b = Bindings {
         buttons: Vec::new(),
         axes: Default::default(),
         sensitivity: 0.045,
     };
     for (i, line) in file.lines().enumerate() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
+        let line = line.split(['#', ';']).next().unwrap_or("").trim();
+        if line.is_empty() || (line.starts_with('[') && line.ends_with(']')) {
             continue;
         }
         let err = || format!("Invalid binding on line {}: {}", i + 1, line);
@@ -228,7 +237,7 @@ impl Mouse {
             self.stick = [0.0; 2];
             return;
         }
-        let seconds = elapsed.as_secs_f32();
+        let seconds = elapsed.as_secs_f32().clamp(0.001, 0.05);
         let weight = 1.0 - (-seconds / 0.020).exp();
         // Filter velocity before limiting it. Clamping bursts first loses motion at low FPS.
         for (v, d) in self
@@ -343,5 +352,27 @@ mod tests {
         assert!(b.buttons.contains(&(b'E', X)));
         assert!(b.buttons.contains(&(b'Y', Y)));
         assert!(parse("RT=NotAKey").is_err());
+    }
+
+    #[test]
+    fn bindings_read_notepad_style_files() {
+        // A BOM from Notepad, a section header, a semicolon comment and a
+        // sided modifier must not disable the whole profile (Darner #823).
+        let b = parse("\u{feff}[Keyboard]\n; movement\nRT=LSHIFT ; left shift\nMoveLeft=A\n").unwrap();
+        assert_eq!(b.axes[1], [0xA0]);
+        assert_eq!(b.axes[2], [b'A']);
+        assert_eq!(key("RControl"), Some(0xA3));
+        assert_eq!(key("LMenu"), Some(0xA4));
+        assert!(parse("[Keyboard]\nRT=NotAKey").is_err());
+    }
+
+    #[test]
+    fn a_long_poll_keeps_most_of_the_look() {
+        let start = Instant::now();
+        let mut normal = Mouse::default();
+        normal.update_look([10, 0], start, Duration::from_millis(8), 0.135);
+        let mut stalled = Mouse::default();
+        stalled.update_look([10, 0], start, Duration::from_millis(200), 0.135);
+        assert!(stalled.velocity[0] > 0.1, "the clamped poll keeps the look: {:?}", stalled.velocity);
     }
 }
