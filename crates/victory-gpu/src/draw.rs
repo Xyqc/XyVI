@@ -639,6 +639,11 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
+    /// The root constants the host list holds at each root parameter
+    /// (graphics, compute), so a bind sends only the words that changed:
+    /// `None` or an empty vector after a root signature change or a word
+    /// set apart from [`State::bind`]. D3D12 keeps the other words.
+    host_constants: [Vec<Option<Vec<u32>>>; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
     /// The host list's [`HostList::rests`] when this state last bound: a
@@ -1492,6 +1497,26 @@ fn dropped(pipeline: usize) {
     }
 }
 
+/// The words of `new` a root parameter that holds `old` must be sent: none
+/// when all are there, all of them when the lengths differ, else the span
+/// from the first to the last word that changed. D3D12 keeps untouched root
+/// constants, so the words outside the span are still set correctly.
+fn constant_span(old: &[u32], new: &[u32]) -> std::ops::Range<usize> {
+    if old.len() != new.len() {
+        return 0..new.len();
+    }
+    let Some(first) = old.iter().zip(new).position(|(a, b)| a != b) else {
+        return 0..0;
+    };
+    let tail = old[first + 1..]
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    first..new.len() - tail
+}
+
 /// Dispatches run on the host so far.
 static DISPATCHED: AtomicU64 = AtomicU64::new(0);
 
@@ -1762,6 +1787,8 @@ impl State {
         self.ambient_tables.clear();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.forget_host_constants(false);
+        self.forget_host_constants(true);
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.fresh_tables.clear();
@@ -1843,6 +1870,29 @@ impl State {
     /// root constants ([`CONSTANTS`]) or the rest ([`OTHERS`]).
     fn rebound(&mut self, what: usize, changed: bool) {
         self.rebinds[what] += u64::from(changed);
+    }
+
+    /// Forgets the root constants the host list holds at every parameter of
+    /// `compute`'s root signature: a new signature's parameters mean other
+    /// things. Inner vectors are kept for the next list.
+    fn forget_host_constants(&mut self, compute: bool) {
+        for words in &mut self.host_constants[usize::from(compute)] {
+            if let Some(words) = words {
+                words.clear();
+            }
+        }
+    }
+
+    /// Forgets the root constants the host list holds at `param` of
+    /// `compute`'s root signature: a word was set apart from [`State::bind`].
+    fn forget_host_parameter(&mut self, compute: bool, param: u32) {
+        if let Some(Some(words)) = self
+            .host_constants
+            .get_mut(usize::from(compute))
+            .and_then(|slots| slots.get_mut(param as usize))
+        {
+            words.clear();
+        }
     }
 
     /// The times the title changed what the next draw or dispatch binds:
@@ -2075,6 +2125,8 @@ impl State {
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.forget_host_constants(false);
+        self.forget_host_constants(true);
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         if self.topology_set {
@@ -2460,6 +2512,7 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
+            self.forget_host_constants(compute);
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -2540,12 +2593,30 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                // D3D12 keeps the words of a root parameter a bind does not
+                // set: send only the span from the first to the last word
+                // that changed, and nothing when none did (larp 3bf768cf).
+                let slots = &mut self.host_constants[usize::from(compute)];
+                if slots.len() <= param as usize {
+                    slots.resize_with(param as usize + 1, || None);
+                }
+                let had = slots[param as usize].get_or_insert_with(Vec::new);
+                let span = constant_span(had, values);
+                if !span.is_empty() {
+                    had.clear();
+                    had.extend_from_slice(values);
+                    // SAFETY: an open list; `values[span]` covers the words
+                    // from the span's first to its last, which the parameter
+                    // holds room for.
+                    unsafe {
+                        let count = span.len() as u32;
+                        let word = values[span.start..].as_ptr().cast();
+                        let at = span.start as u32;
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, count, word, at);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, count, word, at);
+                        }
                     }
                 }
             }
@@ -4428,6 +4499,9 @@ impl State {
             if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
                 // SAFETY: an open list; the root signature has the word.
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
+                // The bind sent the parameter's other words; this one now
+                // holds the last group's count, so send all of them again.
+                self.forget_host_parameter(true, param);
             }
         }
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
@@ -7029,6 +7103,63 @@ mod tests {
         assert_eq!(got.len(), 1024);
         assert_eq!(got.first(), Some(&2999));
         assert!(bake_candidates(vec![0, 0], |_| true).is_empty());
+    }
+
+    /// The span a root parameter is sent with: nothing when all the words
+    /// are there, all of them for another length, else first to last change.
+    #[test]
+    fn root_constant_spans_cover_the_change() {
+        use super::constant_span;
+        assert_eq!(constant_span(&[], &[]), 0..0);
+        assert_eq!(constant_span(&[1, 2], &[1, 2, 3]), 0..3);
+        let a = [1, 2, 3, 4, 5, 6];
+        let b = [1, 7, 3, 8, 5, 6];
+        assert_eq!(constant_span(&a, &a), 0..0);
+        assert_eq!(constant_span(&a, &b), 1..4);
+        assert_eq!(constant_span(&a, &[9, 2, 3, 4, 5, 6]), 0..1);
+        assert_eq!(constant_span(&a, &[1, 2, 3, 4, 5, 9]), 5..6);
+        assert_eq!(constant_span(&a, &[9, 2, 3, 4, 5, 9]), 0..6);
+    }
+
+    /// Sending only a span leaves the host list holding every new word.
+    #[test]
+    fn changing_constants_reconstruct_every_word() {
+        use super::constant_span;
+        let mut seed = 23u64;
+        for len in 1..=64 {
+            let mut old = vec![0; len];
+            for i in 0..500 {
+                let mut new = old.clone();
+                for _ in 0..i % 9 {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    new[(seed >> 32) as usize % len] = seed as u32;
+                }
+                let span = constant_span(&old, &new);
+                old[span.clone()].copy_from_slice(&new[span]);
+                assert_eq!(old, new, "len {len} at {i}");
+            }
+        }
+    }
+
+    /// A signature change or a word set apart from the bind forgets what the
+    /// host list holds there; a parameter the list never had is untouched.
+    #[test]
+    fn root_constants_are_forgotten_when_the_signature_or_a_word_changes() {
+        use super::State;
+        let mut state = State::default();
+        state.host_constants[0].resize_with(2, || None);
+        state.host_constants[0][1] = Some(vec![1, 2, 3]);
+        state.forget_host_parameter(false, 1);
+        assert_eq!(state.host_constants[0][1].as_deref(), Some(&[][..]));
+        state.forget_host_parameter(false, 9);
+        state.host_constants[1].resize_with(3, || None);
+        state.host_constants[1][2] = Some(vec![4, 5]);
+        state.forget_host_constants(true);
+        assert!(
+            state.host_constants[1]
+                .iter()
+                .all(|slot| slot.as_deref().is_none_or(<[u32]>::is_empty))
+        );
     }
 }
 
