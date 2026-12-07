@@ -72,6 +72,10 @@ fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
 
 /// Compute shader classes that only feed or walk ray-tracing structures and
 /// produce unused work when the structure builder is off and every ray misses.
+/// The two trace classes are named for separation from the gather-copy gate
+/// but are kept running: a trace whose rays all miss still writes lighting
+/// (probe irradiance and the reflection buffer), so skipping it darkened the
+/// picture (Darner PR #842).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeadRtKind {
     /// `CSComputeSkinning*`: poses animated meshes solely for BVH input.
@@ -82,9 +86,11 @@ enum DeadRtKind {
     Hair,
     /// `CS_ScreenProbes_TraceRays*_BVH*`: traces screen probes against BVH
     /// (voxel and fallback forms do not walk BVH and must keep running).
+    /// Never left out: every-miss traces still light the scene.
     ProbeTraceBvh,
     /// `CS_RaytraceVBuffer*` (non-Voxels, non-Fallback): traces reflections
-    /// against BVH.
+    /// against BVH. Never left out: every-miss traces still fill the
+    /// reflection buffer.
     RaytraceVBuffer,
     /// `CS_Primary_GatherCopy`: primary probe gather/copy (opt-in skip via
     /// `VICTORY_RT_SKIP_GATHER_COPY=1`).
@@ -172,12 +178,8 @@ fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'s
             Some(DeadRtKind::Hair) if policy.skip_dead => {
                 return Some("ray-tracing hair geometry pass without BVH, left out");
             }
-            Some(DeadRtKind::ProbeTraceBvh) if policy.skip_dead => {
-                return Some("screen-probe BVH trace pass without BVH, left out");
-            }
-            Some(DeadRtKind::RaytraceVBuffer) if policy.skip_dead => {
-                return Some("ray-tracing vbuffer pass without BVH, left out");
-            }
+            // Probe and reflection traces keep running: a ray that misses
+            // still writes lighting the picture uses (Darner PR #842).
             Some(DeadRtKind::PrimaryGatherCopy) if policy.skip_gather_copy => {
                 return Some("primary probe gather-copy pass without BVH, left out");
             }
@@ -1422,6 +1424,28 @@ mod tests {
             skip_dead_only,
         );
         assert!(rt_skin.left_out.is_some());
+
+        // Skinning and hair feed the BVH only, but the two trace classes
+        // still light the scene when every ray misses: they keep running
+        // under the same switch (Darner PR #842).
+        let rt_hair = Pending::new_with(
+            vec![shader("compute", b"CSGenerateHairVB_c88a8f19_Wrapped_1")],
+            None,
+            skip_dead_only,
+        );
+        assert!(rt_hair.left_out.is_some());
+        let probe_trace = Pending::new_with(
+            vec![shader("compute", b"CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed")],
+            None,
+            skip_dead_only,
+        );
+        assert_eq!(probe_trace.left_out, None);
+        let reflection_trace = Pending::new_with(
+            vec![shader("compute", b"CS_RaytraceVBuffer_ShaderBinning_WithFar")],
+            None,
+            skip_dead_only,
+        );
+        assert_eq!(reflection_trace.left_out, None);
 
         let non_compute = Pending::new_with(
             vec![shader("vertex", b"CSComputeSkinningRigidVelocity_1")],
