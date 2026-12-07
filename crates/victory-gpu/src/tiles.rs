@@ -147,10 +147,41 @@ impl Heap {
 /// the card (a texture names its heaps by place).
 static POOL: Mutex<Vec<Option<Heap>>> = Mutex::new(Vec::new());
 
-/// `count` tiles of one heap, in as many runs as it takes, the lowest free
-/// tiles first (single free tiles are used up before a long run is cut):
-/// the heap, its place in the pool and the runs (first tile, tiles). A new
-/// heap is made when no heap has that many free.
+/// The runs to take for `count` tiles of `free`, and `free` after: the
+/// shortest run first, the lowest of equals, so that a long run is cut only
+/// by what no shorter run can give. A long run is what the pool wants: the
+/// largest level takes 256 tiles, and a heap goes back to the card only when
+/// every one of its 1024 tiles is free. Two tiles off the bottom of a
+/// 300-tile run while a single tile stands free leave the run 298 long and
+/// the single still free; taking the single first leaves the run 299 long and
+/// nothing else. `free` stays in order, no two runs touching.
+fn pick(free: &mut Vec<(u32, u32)>, count: u32) -> Option<Vec<(u32, u32)>> {
+    if count == 0 || count > free.iter().map(|run| run.1).sum() {
+        return None;
+    }
+    let mut runs = Vec::new();
+    let mut left = count;
+    while left > 0 {
+        let at = (0..free.len()).min_by_key(|&at| (free[at].1, free[at].0))?;
+        let (start, tiles) = free[at];
+        let part = tiles.min(left);
+        runs.push((start, part));
+        if part == tiles {
+            free.remove(at);
+        } else {
+            // The cut run keeps its higher end: its place in `free` does not
+            // move, so the order of the runs does not change.
+            free[at] = (start + part, tiles - part);
+        }
+        left -= part;
+    }
+    Some(runs)
+}
+
+/// `count` tiles of one heap, in as many runs as it takes, as `pick` picks
+/// them (single free tiles are used up before a long run is cut): the heap,
+/// its place in the pool and the runs (first tile, tiles). A new heap is made
+/// when no heap has that many free.
 fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
     if count == 0 || count > HEAP_TILES {
         return None;
@@ -193,19 +224,7 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
         }
     };
     let h = pool[index].as_mut()?;
-    let mut runs = Vec::new();
-    let mut left = count;
-    while left > 0 {
-        let &(start, tiles) = h.free.first()?;
-        let part = tiles.min(left);
-        runs.push((start, part));
-        if part == tiles {
-            h.free.remove(0);
-        } else {
-            h.free[0] = (start + part, tiles - part);
-        }
-        left -= part;
-    }
+    let runs = pick(&mut h.free, count)?;
     Some((h.heap.clone(), index, runs))
 }
 
@@ -1478,6 +1497,34 @@ void look() {
         assert_eq!(parse_floor(Some("2048")), 2048 << 10);
         assert_eq!(parse_floor(Some(&(1u64 << 54).to_string())), u64::MAX);
         assert_eq!(parse_floor(Some(&u64::MAX.to_string())), u64::MAX);
+    }
+
+    #[test]
+    fn single_free_tiles_are_used_before_a_long_run_is_cut() {
+        // A long run at the bottom of the heap and one single tile above it:
+        // two tiles come from the single and the bottom of the long run, so
+        // that the run stays 299 tiles long, not 298 with the single left
+        // over. The run is cut at its lowest end, as before.
+        let mut free = vec![(0, 300), (400, 1)];
+        assert_eq!(pick(&mut free, 2), Some(vec![(400, 1), (0, 1)]));
+        assert_eq!(free, vec![(1, 299)]);
+        // The shortest run is taken whole even when a longer one starts
+        // below it.
+        let mut free = vec![(0, 8), (20, 3), (40, 300)];
+        assert_eq!(pick(&mut free, 3), Some(vec![(20, 3)]));
+        assert_eq!(free, vec![(0, 8), (40, 300)]);
+        // A run shorter than what is left goes whole before a long one is
+        // cut, and the remaining tiles are cut from the long one's lowest
+        // end.
+        let mut free = vec![(0, 300), (400, 2)];
+        assert_eq!(pick(&mut free, 5), Some(vec![(400, 2), (0, 3)]));
+        assert_eq!(free, vec![(3, 297)]);
+        // Nothing asked for, or not enough free: nothing goes, and `free` is
+        // as it was.
+        let mut free = vec![(0, 4)];
+        assert_eq!(pick(&mut free, 0), None);
+        assert_eq!(pick(&mut free, 5), None);
+        assert_eq!(free, vec![(0, 4)]);
     }
 
     #[test]

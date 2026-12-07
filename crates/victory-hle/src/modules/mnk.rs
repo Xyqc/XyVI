@@ -100,6 +100,8 @@ fn parse(file: &str) -> Result<Bindings, String> {
         }
         let keys = input
             .split(',')
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
             .map(|k| key(k).ok_or_else(err))
             .collect::<Result<Vec<_>, _>>()?;
         if let Some((_, bit)) = BUTTONS
@@ -364,6 +366,19 @@ mod tests {
         assert_eq!(key("RControl"), Some(0xA3));
         assert_eq!(key("LMenu"), Some(0xA4));
         assert!(parse("[Keyboard]\nRT=NotAKey").is_err());
+    }
+
+    #[test]
+    fn empty_bindings_unbind_and_trailing_commas_parse() {
+        // An empty value, spaces around a name and a trailing comma are
+        // normal in a hand-edited file: none may disable the whole profile
+        // (Darner #672).
+        let b = parse("RB =\nMoveLeft = A,\nRT =   \n").unwrap();
+        assert!(!b.buttons.iter().any(|&(_, bit)| bit == RIGHT_SHOULDER));
+        assert_eq!(b.axes[2], [b'A']);
+        assert!(b.axes[1].is_empty());
+        assert!(parse("NotAControl =").is_err());
+        assert!(parse("RT = Mouse1, NotAKey").is_err());
     }
 
     #[test]

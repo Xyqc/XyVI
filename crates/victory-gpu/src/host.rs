@@ -1645,6 +1645,12 @@ fn fresh_open() -> bool {
 /// after all (submitted again without a reset, or recorded into before it).
 static FRESH_OPEN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// [`FRESH_OPEN`]'s kept/closed counts, for the reset test.
+#[cfg(test)]
+pub(crate) fn fresh_open_counts() -> [u64; 3] {
+    [0, 1, 2].map(|i| FRESH_OPEN[i].load(Ordering::Relaxed))
+}
+
 /// [`FRESH_OPEN`], for the frame-rate line.
 fn fresh_open_line(frames: f64) {
     let [open, kept, closed] = [0, 1, 2].map(|i| FRESH_OPEN[i].swap(0, Ordering::Relaxed) as f64 / frames);
