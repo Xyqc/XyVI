@@ -572,6 +572,11 @@ fn twin_texture(
         return None;
     };
     let _ = crate::host::resident(&host.device, &texture);
+    crate::residency_priority::set_resource(
+        &host.device,
+        &texture,
+        crate::residency_priority::Priority::Critical,
+    );
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -633,6 +638,11 @@ fn twin_texture(
         }
         texture.map(|texture| {
             let _ = crate::host::resident(&host.device, &texture);
+            crate::residency_priority::set_resource(
+                &host.device,
+                &texture,
+                crate::residency_priority::Priority::Critical,
+            );
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
@@ -4148,6 +4158,15 @@ fn host_texture_as(
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
+        // A committed host copy of a render target, depth texture or unordered
+        // access texture is hot next to the streamed ones: keep WDDM from
+        // trimming it first (VICTORY_RESIDENCY_PRIORITY). Placed copies (in a
+        // block, tiled) returned above and are left at NORMAL with their heap.
+        if !reserved
+            && let Some(priority) = crate::residency_priority::for_texture_flags(d.flags)
+        {
+            crate::residency_priority::set_resource(&host.device, t, priority);
+        }
     }
     texture.map(|t| (t, false))
 }

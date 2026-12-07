@@ -84,6 +84,8 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+#[cfg(windows)]
+mod residency_priority;
 pub mod resource;
 pub mod save_share;
 pub mod root;
