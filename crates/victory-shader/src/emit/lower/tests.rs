@@ -1280,3 +1280,227 @@
         l.quad_read(x, [0, 1, 2, 3]);
         assert_eq!(l.s.m.call_args(ballot).count(), 1, "the identity path added a guard");
     }
+
+#[test]
+fn negated_lds_add_lowers_to_cmpxchg_across_guard_selects_and_cross_block_phis() {
+    let ds_add = [0x36u32 << 26, (1u32 << 8) | 3]; // ds_add_u32 v3, v1
+    let ds_add_rtn = [
+        (0x36u32 << 26) | (0x20u32 << 18),
+        (1u32 << 24) | (1u32 << 8) | 3,
+    ]; // ds_add_rtn_u32 v1, v3, v1
+    let v_mov_v1_s1 = 0x7E02_0201u32; // v_mov_b32 v1, s1
+    let v_mov_v2_s1 = 0x7E04_0201u32; // v_mov_b32 v2, s1
+    let v_mov_v3_0 = 0x7E06_0280u32; // v_mov_b32 v3, 0
+    let v_sub_0_v1 = (0x26u32 << 25) | (1 << 17) | (1 << 9) | 0x80; // v_sub_nc_u32 v1, 0, v1
+    let v_sub_7_v1 = (0x26u32 << 25) | (1 << 17) | (1 << 9) | 0x87; // v_sub_nc_u32 v1, 7, v1
+    let v_add_5_v1 = (0x25u32 << 25) | (1 << 17) | (1 << 9) | 0x85; // v_add_nc_u32 v1, 5, v1
+    let v_add_5_v1_from_v2 = (0x25u32 << 25) | (1 << 17) | (2 << 9) | 0x85; // v_add_nc_u32 v1, 5, v2
+    let v_add_1_v1 = (0x25u32 << 25) | (1 << 17) | (1 << 9) | 0x81; // v_add_nc_u32 v1, 1, v1
+    let v_not_v1 = 0x7E00_0000u32 | (1 << 17) | (0x37 << 9) | 257; // v_not_b32 v1, v1
+    let v_mul_v1_m1 = [
+        (0x35u32 << 26) | (0x169u32 << 16) | 1,
+        257u32 | (0xC1u32 << 9),
+    ]; // v_mul_lo_u32 v1, v1, -1
+    let v_mov_v1_m1 = 0x7E02_02C1u32; // v_mov_b32 v1, -1
+
+    let run = |words: &[u32], threads: u32, expect_guard: bool| -> (usize, usize) {
+        thread_local! {
+            static COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+        }
+        crate::emit::shader::INSPECT_FINISHED.set(Some(|m| {
+            COUNTS.set(m.atomic_add_and_cmpxchg_counts());
+        }));
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![RootParam {
+                sgprs: 2,
+                ..root(RootType::Constants, 0, 0)
+            }],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (1 << 15) | (2 << 1),
+                threads: [threads, 1, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, false, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        if expect_guard {
+            assert!(
+                st.guards.iter().flatten().any(|g| g.is_some()),
+                "expected per-instruction EXEC guard (`Tag::Guard` select)"
+            );
+        }
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+        .unwrap();
+        assert!(crate::emit::shader::INSPECT_FINISHED.get().is_none());
+        COUNTS.get()
+    };
+
+    // Negated spellings lower to a `cmpxchg` loop (`(0, 1)`).
+    assert_eq!(
+        run(&[v_mov_v1_s1, v_mov_v3_0, v_sub_0_v1, ds_add[0], ds_add[1], S_ENDPGM], 1, false),
+        (0, 1),
+        "0 - x on ds_add_u32"
+    );
+    assert_eq!(
+        run(
+            &[
+                v_mov_v1_s1,
+                v_mov_v3_0,
+                v_mul_v1_m1[0],
+                v_mul_v1_m1[1],
+                ds_add_rtn[0],
+                ds_add_rtn[1],
+                S_ENDPGM,
+            ],
+            1,
+            false,
+        ),
+        (0, 1),
+        "x * -1 on ds_add_rtn_u32"
+    );
+    assert_eq!(
+        run(
+            &[
+                v_mov_v1_s1,
+                v_mov_v3_0,
+                v_not_v1,
+                v_add_1_v1,
+                ds_add_rtn[0],
+                ds_add_rtn[1],
+                S_ENDPGM,
+            ],
+            1,
+            false,
+        ),
+        (0, 1),
+        "~x + 1 on ds_add_rtn_u32"
+    );
+
+    // Straight-line EXEC narrowing without `s_cbranch_execz` emits genuine
+    // `Tag::Guard` `Op::Select` wrappers around `v1` before `ds_add_rtn_u32`.
+    assert_eq!(
+        run(
+            &[
+                v_mov_v1_s1,
+                v_mov_v3_0,
+                0x7D88_0000, // v_cmp_gt_u32 vcc_lo, s0, v0
+                0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
+                v_sub_0_v1,
+                ds_add_rtn[0],
+                ds_add_rtn[1],
+                0xBEFE_030C, // s_mov_b32 exec_lo, s12
+                S_ENDPGM,
+            ],
+            32,
+            true,
+        ),
+        (0, 1),
+        "EXEC-guarded 0 - x (`Tag::Guard` select) on ds_add_rtn_u32"
+    );
+    assert_eq!(
+        run(
+            &[
+                v_mov_v1_s1,
+                v_mov_v3_0,
+                0x7D88_0000,
+                0xBE8C_3C6A,
+                v_not_v1,
+                v_add_1_v1,
+                ds_add_rtn[0],
+                ds_add_rtn[1],
+                0xBEFE_030C,
+                S_ENDPGM,
+            ],
+            32,
+            true,
+        ),
+        (0, 1),
+        "EXEC-guarded ~x + 1 (`Tag::Guard` select) on ds_add_rtn_u32"
+    );
+
+    // Cross-block uniform branch join: one arm negates `v1 = 0 - v1`, the other
+    // leaves `v1` positive, joining into an IR block `Op::Phi` populated by
+    // `fill_phis` before `ds_add_rtn_u32`.
+    assert_eq!(
+        run(
+            &[
+                v_mov_v1_s1,
+                v_mov_v3_0,
+                0xBF06_8000, // s_cmp_eq_u32 s0, 0
+                0xBF85_0001, // s_cbranch_scc1 +1 (skip negation)
+                v_sub_0_v1,
+                ds_add_rtn[0],
+                ds_add_rtn[1],
+                S_ENDPGM,
+            ],
+            1,
+            false,
+        ),
+        (0, 1),
+        "cross-block phi feeding ds_add_rtn_u32"
+    );
+
+    // Dead negated value overwritten inside a branch before `ds_add_u32` is
+    // simplified away by `optimise`, keeping positive `v2 + 5` on `atomicrmw add`.
+    assert_eq!(
+        run(
+            &[
+                v_mov_v1_s1,
+                v_mov_v2_s1,
+                v_mov_v3_0,
+                v_sub_0_v1,  // v1 = 0 - s1 (dead inside taken branch below)
+                0x7D88_0000, // v_cmp_gt_u32 vcc_lo, s0, v0
+                0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
+                0xBF88_0003, // s_cbranch_execz +3
+                v_add_5_v1_from_v2, // v1 = s1 + 5
+                ds_add[0],
+                ds_add[1],
+                0xBEFE_030C,
+                S_ENDPGM,
+            ],
+            32,
+            false,
+        ),
+        (1, 0),
+        "dead prior negation overwritten before ds_add_u32 stays atomicrmw add"
+    );
+
+    // Non-negated operands keep direct `atomicrmw add` (`(1, 0)`).
+    assert_eq!(
+        run(&[v_mov_v1_s1, v_mov_v3_0, ds_add[0], ds_add[1], S_ENDPGM], 1, false),
+        (1, 0),
+        "plain x"
+    );
+    assert_eq!(
+        run(&[v_mov_v1_s1, v_mov_v3_0, v_add_5_v1, ds_add[0], ds_add[1], S_ENDPGM], 1, false),
+        (1, 0),
+        "x + 5"
+    );
+    assert_eq!(
+        run(&[v_mov_v1_s1, v_mov_v3_0, v_sub_7_v1, ds_add_rtn[0], ds_add_rtn[1], S_ENDPGM], 1, false),
+        (1, 0),
+        "7 - x"
+    );
+    assert_eq!(
+        run(&[v_mov_v1_m1, v_mov_v3_0, ds_add[0], ds_add[1], S_ENDPGM], 1, false),
+        (1, 0),
+        "constant -1"
+    );
+}

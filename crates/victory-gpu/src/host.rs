@@ -1193,6 +1193,10 @@ fn create() -> anyhow::Result<Host> {
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        // NVIDIA's graphics stages read user data at rows the driver cannot
+        // know (`victory_shader::emit::USER_ZERO`); part of `host_settings`, so
+        // of the cache's key.
+        victory_shader::emit::set_host_nvidia(crate::indirect::nvidia(&device));
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
         match crate::streamline::device_shader_model(&device) {

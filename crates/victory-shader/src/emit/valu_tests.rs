@@ -284,6 +284,7 @@ fn run_buffer_cases_on(
                 ud[u.index as usize] = match (u.root, u.slot) {
                     (RootType::Constants, 0) => inputs[u.dword as usize],
                     (RootType::Table, 1) => 0,
+                    (RootType::Other(super::USER_ZERO), 0) => 0,
                     other => panic!("unexpected user data {other:?}"),
                 };
             }
@@ -2174,6 +2175,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
                 ud[u.index as usize] = match (u.root, u.slot) {
                     (RootType::Constants, 0) => inputs[u.dword as usize],
                     (RootType::Table, 1) => 0,
+                    (RootType::Other(super::USER_ZERO), 0) => 0,
                     other => panic!("unexpected user data {other:?}"),
                 };
             }
@@ -2767,4 +2769,122 @@ fn sdwa_16bit_dst_unused_sext_sign_extends_word0() {
             );
         });
     }
+}
+
+/// Every user-data read adds the host's zero dword to its row
+/// (`USER_ZERO`): the program reads several user-data dwords (four root
+/// constants and a table) and asks for the zero once.
+#[test]
+fn user_data_rows_add_the_host_zero() {
+    let zero = RootType::Other(super::USER_ZERO);
+    lower::TEST_USER_ZERO.set(Some(true));
+    let shader = build_valu_cs(&[]);
+    lower::TEST_USER_ZERO.set(Some(false));
+    let without = build_valu_cs(&[]);
+    lower::TEST_USER_ZERO.set(None);
+    let zeros = shader.user_data.iter().filter(|u| u.root == zero).count();
+    assert_eq!(zeros, 1, "{:?}", shader.user_data);
+    let others = shader.user_data.iter().filter(|u| u.root != zero).count();
+    assert!(others >= 2, "{:?}", shader.user_data);
+    // Otherwise the translation is the one without it: no zero dword, the
+    // same DXIL as the host's own choice for a compute program (never
+    // wanted).
+    assert!(without.user_data.iter().all(|u| u.root != zero), "{:?}", without.user_data);
+    assert_eq!(without.dxil, build_valu_cs(&[]).dxil);
+}
+
+#[test]
+fn user_zero_is_for_nvidia_graphics_stages_only() {
+    for (nvidia, stage, wanted) in [
+        (true, HwStage::Ps, true),
+        (true, HwStage::Ms, true),
+        (true, HwStage::Vs, true),
+        (true, HwStage::Cs, false),
+        (false, HwStage::Ps, false),
+        (false, HwStage::Ms, false),
+        (false, HwStage::Cs, false),
+    ] {
+        assert_eq!(lower::user_zero_for(nvidia, stage), wanted, "nvidia {nvidia}, {stage:?}");
+    }
+}
+
+
+/// `ds_add_u32` and `ds_add_rtn_u32` given a negated operand (`0 - b`,
+/// `b * -1`, or `~b + 1`) lower to the compare-exchange loop so NVIDIA's D3D12
+/// compiler accepts the compute pipeline instead of failing with `E_OUTOFMEMORY`
+/// (`0x8007000E`), and produce `a - b` (wrapping) with `a` returned by `_rtn`.
+#[test]
+fn an_lds_addition_of_negated_data_runs_on_the_card() {
+    const DS_ADD_U32: u8 = 0x00;
+    const DS_ADD_RTN_U32: u8 = 0x20;
+    let cases = [
+        [10u32, 3, 0, 0],
+        [3, 10, 0, 0],
+        [0, 1, 0, 0],
+        [0x8000_0000, 0xFFFF_FFFF, 0, 0],
+    ];
+    let negations: [(&str, Vec<u32>); 3] = [
+        ("0 - b", vec![vop2(0x26, 2, 0x80, 2)]),
+        ("b * -1", vop3(0x169, 2, vgpr(2), 0xC1, 0).to_vec()),
+        (
+            "~b + 1",
+            vec![vop1(0x037, 2, vgpr(2)), vop2(0x25, 2, 0x81, 2)],
+        ),
+    ];
+    for (spelling, neg) in &negations {
+        for (op, name, returns_old) in [
+            (DS_ADD_U32, "ds_add_u32", false),
+            (DS_ADD_RTN_U32, "ds_add_rtn_u32", false),
+            (DS_ADD_RTN_U32, "ds_add_rtn_u32 (old value)", true),
+        ] {
+            let mut body = vec![vop1(0x001, 5, 0x80)]; // v5 = 0
+            body.extend(ds(DS_WRITE_B32, 0, 5, 1)); // LDS[0] = v1 (a)
+            body.extend_from_slice(neg); // v2 = -b
+            if returns_old {
+                body.extend(ds(op, 0, 5, 2)); // v0 = old; LDS[0] += -b
+            } else {
+                body.extend(ds(op, 3, 5, 2)); // LDS[0] += -b
+                body.extend(ds(DS_READ_B32, 0, 5, 0)); // v0 = LDS[0]
+            }
+            let shader = build_cs(&body, 1, 512);
+            run_cases_on(&shader, &cases, &[("hardware", false)], |backend, _, inp, got| {
+                let want = if returns_old {
+                    inp[0]
+                } else {
+                    inp[0].wrapping_sub(inp[1])
+                };
+                assert_eq!(
+                    got, want,
+                    "{backend}: {name} ({spelling}) of {:#x} from {:#x} gave {got:#x}",
+                    inp[1], inp[0],
+                );
+            });
+        }
+    }
+
+    // Cross-block uniform branch join on the card: s2 == 0 selects `-b`,
+    // s2 != 0 selects `+b`, feeding `ds_add_rtn_u32` through an IR join phi.
+    let mut join_body = vec![
+        vop1(0x001, 5, 0x80), // v5 = 0
+    ];
+    join_body.extend(ds(DS_WRITE_B32, 0, 5, 1)); // LDS[0] = v1 (a)
+    join_body.push(0xBF06_8002); // s_cmp_eq_u32 s2, 0
+    join_body.push(0xBF84_0001); // s_cbranch_scc0 +1 (keep +b when s2 != 0)
+    join_body.push(vop2(0x26, 2, 0x80, 2)); // v2 = 0 - b
+    join_body.extend(ds(DS_ADD_RTN_U32, 3, 5, 2)); // LDS[0] += v2
+    join_body.extend(ds(DS_READ_B32, 0, 5, 0)); // v0 = LDS[0]
+    let join_shader = build_cs(&join_body, 1, 512);
+    run_cases_on(
+        &join_shader,
+        &[[20u32, 7, 0, 0], [20, 7, 1, 0]],
+        &[("hardware", false)],
+        |backend, _, inp, got| {
+            let want = if inp[2] == 0 {
+                inp[0].wrapping_sub(inp[1])
+            } else {
+                inp[0].wrapping_add(inp[1])
+            };
+            assert_eq!(got, want, "{backend}: join-phi ds_add_rtn_u32 ({inp:?}) gave {got}");
+        },
+    );
 }

@@ -257,6 +257,28 @@ fn air() -> f32 {
     })
 }
 
+/// How much brighter than the room's level a lamp, window or glass door may
+/// count in the estimate (`VICTORY_AMBIENT_ROOM=<multiple over 1>`; unset or
+/// 1 and under: off, the fixed bound of 20). With it the room's slow mean
+/// leaves the bright cells out, so turning the camera does not carry the
+/// walls' light with it (Darner #784, #583).
+fn room() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let multiple = room_from(std::env::var("VICTORY_AMBIENT_ROOM").ok().as_deref());
+        if multiple > 0.0 {
+            tracing::info!(multiple, "the stand-in bounds bright surfaces by the room's level (VICTORY_AMBIENT_ROOM)");
+        }
+        multiple
+    })
+}
+
+/// [`room`] from its setting: a finite multiple over 1 (at most 1000), else 0.
+fn room_from(set: Option<&str>) -> f32 {
+    let multiple = set.and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0);
+    if multiple.is_finite() && multiple > 1.0 { multiple.min(1000.0) } else { 0.0 }
+}
+
 /// The most light transparent surfaces and particles get from their volume,
 /// as a multiple of the light around (`VICTORY_AMBIENT_ALPHA=<multiple>`;
 /// unset: 1, on; 0: what the title has; [`Role::Alpha`]).
@@ -325,6 +347,17 @@ RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+// VICTORY_AMBIENT_ROOM (#583, #784): a sample counts no brighter than ROOM
+// times the room's level (the slow mean, from the frames before), and the slow
+// mean leaves out the cells at half that or more. 0: the fixed bound of 20.
+#ifndef ROOM
+#define ROOM 0.0
+#endif
+// How bright a sample may count. Never under 0.001, so that a room whose level
+// went to nothing can rise again.
+float room_bound(float4 room) {
+    return ROOM > 0.0 && room.a > 0.0 ? clamp(ROOM * dot(room.rgb, LUMA), 0.001, 20.0) : 20.0;
+}
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -341,6 +374,7 @@ RWTexture2D<float3> radiance : register(u0);
 void keep(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     radiance.GetDimensions(w, h);
+    float bound = room_bound(cells[CELLS]);
     float3 sum = 0;
     for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
@@ -355,7 +389,7 @@ void keep(uint3 at : SV_DispatchThreadID) {
         // of the five by five does not make the cell's mean its own (a
         // character's mosaic of probe tiles, cool_fox #151).
         c = min(c, float3(30.0, 30.0, 30.0));
-        c /= max(1.0, dot(c, LUMA) / 20.0);
+        c /= max(1.0, dot(c, LUMA) / bound);
         // Not the stand-in's own light, reflected (`once=1`).
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
     }
@@ -364,14 +398,26 @@ void keep(uint3 at : SV_DispatchThreadID) {
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void mean() {
-    float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
     float4 was = cells[CELLS];
-    float3 now = sum / CELLS;
+    // With ROOM, the cells at half the bound or more (lamps, windows, glass)
+    // are left out: what is left is the level of the room.
+    float top = ROOM > 0.0 && was.a > 0.0 ? 0.5 * room_bound(was) : 1e30;
+    float3 sum = 0, kept = 0;
+    float n = 0;
+    for (uint i = 0; i < CELLS; i++) {
+        float3 L = cells[i].rgb;
+        sum += L;
+        if (dot(L, LUMA) < top) { kept += L; n += 1.0; }
+    }
+    // Fewer than half under it: the room is brighter than its level says
+    // (a lamp came on, the door to the street opened), so all of them count.
+    float3 now = ROOM > 0.0 && n >= 0.5 * CELLS ? kept / n : sum / CELLS;
     // The room's mean is a scale for caps and reflections, not a light of
     // its own: a room caught against a lamp stays so for a while (cool_fox
-    // #151, the mean of the mosaic's cells).
-    cells[CELLS] = float4(min(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 2.0), 1.0);
+    // #151, the mean of the mosaic's cells). With ROOM the level falls four
+    // times slower than it rises, as Darner's VICTORY_AMBIENT_HOLD does.
+    float rate = ROOM > 0.0 && dot(now, LUMA) < dot(was.rgb, LUMA) ? follow * 0.25 : follow;
+    cells[CELLS] = float4(min(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 2.0), 1.0);
 }
 #endif
 
@@ -679,7 +725,7 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define {part}\n#define ROOM {:?}\n{SOURCE}", room()), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -1168,6 +1214,8 @@ mod tests {
         let passes = [
             ("KEEP", s!("keep")),
             ("KEEP", s!("mean")),
+            ("KEEP\n#define ROOM 8.0", s!("keep")),
+            ("KEEP\n#define ROOM 8.0", s!("mean")),
             ("PLACE", s!("place")),
             ("GATHER", s!("gather")),
             ("RAISE", s!("raise")),
@@ -1346,6 +1394,15 @@ mod tests {
         assert_eq!(alpha_from("off"), 0.0);
         assert_eq!(alpha_from(" 1 "), 1.0);
         assert_eq!(alpha_from("0.75"), 0.75);
+    }
+
+    #[test]
+    fn room_setting_is_a_multiple_over_one() {
+        for set in [None, Some(""), Some("0"), Some("1"), Some("0.5"), Some("-8"), Some("nan"), Some("inf"), Some("off")] {
+            assert_eq!(room_from(set), 0.0, "{set:?}");
+        }
+        assert_eq!(room_from(Some(" 8 ")), 8.0);
+        assert_eq!(room_from(Some("1e9")), 1000.0);
     }
 
     #[test]

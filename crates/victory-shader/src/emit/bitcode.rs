@@ -371,6 +371,169 @@ impl Module {
         }
     }
 
+    fn is_i32_const(&self, v: V, want: u32) -> bool {
+        self.int_value(v).is_some_and(|x| x as u32 == want)
+    }
+
+    /// Whether `v` (or any arm of a `select` or `phi` tree feeding it) is an
+    /// integer negation (`0 - x`, `x * -1`, `-1 * x`, `~x + 1`, `1 + ~x`, or
+    /// `~x - -1`) of a non-constant value.
+    ///
+    /// LLVM folds all of those spellings to `sub i32 0, %x`, which causes
+    /// NVIDIA's D3D12 DXIL compiler to reject an LDS `atomicrmw add` with
+    /// `E_OUTOFMEMORY` (`0x8007000E`) at compute pipeline creation (see
+    /// [`Module::lower_negated_lds_adds`]).
+    pub(crate) fn has_negated_addend(&self, v: V) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut seen_not = std::collections::HashSet::new();
+        self.negated_inner(v, &mut seen, &mut seen_not)
+    }
+
+    fn negated_inner(
+        &self,
+        v: V,
+        seen: &mut std::collections::HashSet<u32>,
+        seen_not: &mut std::collections::HashSet<u32>,
+    ) -> bool {
+        let V::Inst(id) = v else {
+            return false;
+        };
+        if !seen.insert(id) {
+            return false;
+        }
+        let Some(inst) = self.insts.get(id as usize) else {
+            return false;
+        };
+        match &inst.op {
+            Op::Select(_, t, f) => {
+                self.negated_inner(*t, seen, seen_not) || self.negated_inner(*f, seen, seen_not)
+            }
+            Op::Phi(arms) => arms
+                .iter()
+                .any(|&(arm, _)| self.negated_inner(arm, seen, seen_not)),
+            Op::Bin(Bin::Sub, a, b) => {
+                (self.is_i32_const(*a, 0) && !matches!(b, V::Const(_)))
+                    || (self.is_i32_const(*b, u32::MAX) && self.bitwise_not_inner(*a, seen_not))
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                (self.is_i32_const(*a, u32::MAX) && !matches!(b, V::Const(_)))
+                    || (self.is_i32_const(*b, u32::MAX) && !matches!(a, V::Const(_)))
+            }
+            Op::Bin(Bin::Add, a, b) => {
+                (self.is_i32_const(*a, 1) && self.bitwise_not_inner(*b, seen_not))
+                    || (self.is_i32_const(*b, 1) && self.bitwise_not_inner(*a, seen_not))
+            }
+            _ => false,
+        }
+    }
+
+    fn bitwise_not_inner(
+        &self,
+        v: V,
+        seen: &mut std::collections::HashSet<u32>,
+    ) -> bool {
+        let V::Inst(id) = v else {
+            return false;
+        };
+        if !seen.insert(id) {
+            return false;
+        }
+        let Some(inst) = self.insts.get(id as usize) else {
+            return false;
+        };
+        match &inst.op {
+            Op::Select(_, t, f) => {
+                self.bitwise_not_inner(*t, seen) || self.bitwise_not_inner(*f, seen)
+            }
+            Op::Phi(arms) => arms
+                .iter()
+                .any(|&(arm, _)| self.bitwise_not_inner(arm, seen)),
+            Op::Bin(Bin::Xor, a, b) => {
+                (self.is_i32_const(*a, u32::MAX) && !matches!(b, V::Const(_)))
+                    || (self.is_i32_const(*b, u32::MAX) && !matches!(a, V::Const(_)))
+            }
+            Op::Bin(Bin::Sub, a, b) => {
+                self.is_i32_const(*a, u32::MAX) && !matches!(b, V::Const(_))
+            }
+            _ => false,
+        }
+    }
+
+    /// Rewrites any LDS (`addrspace(3)`) `atomicrmw add` whose addend (or any
+    /// arm of a `select` or `phi` tree feeding it) is an integer negation into
+    /// an equivalent compare-exchange retry loop (`old + data`), preserving the
+    /// original instruction's value id as the loop's `old` phi.
+    ///
+    /// Runs after `fill_phis` and `optimise` so cross-block `Op::Phi` arms are
+    /// populated and dead guard-select arms have already been simplified away.
+    pub(crate) fn lower_negated_lds_adds(&mut self) {
+        let mut b = 0;
+        while b < self.blocks.len() {
+            let found = self.blocks[b].body.iter().enumerate().find_map(|(pos, &id)| {
+                let Op::AtomicRmw(Rmw::Add, ptr, data) = self.insts[id as usize].op else {
+                    return None;
+                };
+                let ptr_ty = self.type_of(ptr);
+                let is_lds = matches!(self.types.get(ptr_ty.0 as usize), Some(TypeDef::Ptr(_, 3)));
+                (is_lds && self.has_negated_addend(data)).then_some((pos, id, ptr, data))
+            });
+            let Some((pos, rmw_id, ptr, data)) = found else {
+                b += 1;
+                continue;
+            };
+
+            let val_ty = self.insts[rmw_id as usize].ty;
+            let i1_ty = self.int(1);
+            let pair_ty = self.ty(TypeDef::Struct(None, vec![val_ty, i1_ty]));
+
+            let after: Vec<u32> = self.blocks[b].body.drain(pos + 1..).collect();
+            let popped = self.blocks[b].body.pop();
+            debug_assert_eq!(popped, Some(rmw_id));
+            self.tags.remove(&rmw_id);
+            let old_term = self.blocks[b].term.take();
+
+            let lp = self.new_block();
+            let exit = self.new_block();
+
+            let push_raw = |m: &mut Self, blk: usize, ty: Ty, op: Op| -> V {
+                let id = m.insts.len() as u32;
+                m.insts.push(Inst { ty, op });
+                m.blocks[blk].body.push(id);
+                V::Inst(id)
+            };
+
+            let init = push_raw(self, b, val_ty, Op::Load(ptr));
+            self.blocks[b].term = Some(Term::Br(lp));
+
+            let old = V::Inst(rmw_id);
+            self.blocks[lp].phis.push(rmw_id);
+            let new_val = push_raw(self, lp, val_ty, Op::Bin(Bin::Add, old, data));
+            let pair = push_raw(self, lp, pair_ty, Op::CmpXchg(ptr, old, new_val));
+            let prev = push_raw(self, lp, val_ty, Op::Extract(pair, 0));
+            let done = push_raw(self, lp, i1_ty, Op::Cmp(pred::EQ, prev, old));
+            self.insts[rmw_id as usize].op = Op::Phi(vec![(init, b), (prev, lp)]);
+            self.blocks[lp].term = Some(Term::CondBr(done, exit, lp));
+
+            self.blocks[exit].body = after;
+            self.blocks[exit].term = old_term;
+
+            for &succ in successors(old_term).iter() {
+                for i in 0..self.blocks[succ].phis.len() {
+                    let phi_id = self.blocks[succ].phis[i];
+                    if let Op::Phi(incoming) = &mut self.insts[phi_id as usize].op {
+                        for (_, from) in incoming.iter_mut() {
+                            if *from == b {
+                                *from = exit;
+                            }
+                        }
+                    }
+                }
+            }
+
+            b += 1;
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn call_args<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [V]> {
         self.insts.iter().filter_map(move |inst| match &inst.op {
@@ -380,6 +543,8 @@ impl Module {
     }
 
     /// Evaluate the integer address arithmetic of a synthetic test shader with known user data.
+    /// User-data dwords past `user` read 0: the host's own dwords after the layout's, such as
+    /// the zero every user-data row adds (`shader.rs` `USER_ZERO`).
     #[cfg(test)]
     pub(super) fn address_value(&self, v: V, user: &[u32]) -> Option<u32> {
         if let Some(n) = self.int_value(v) {
@@ -405,8 +570,8 @@ impl Module {
                 if self.funcs[*f as usize].name != "dx.op.cbufferLoadLegacy.i32" {
                     return None;
                 }
-                let row = self.int_value(args[2])? as usize;
-                user.get(4 * row + *dword as usize).copied()
+                let row = eval(args[2])? as usize;
+                Some(user.get(4 * row + *dword as usize).copied().unwrap_or(0))
             }
             Op::Call(f, args)
                 if self.funcs[*f as usize].name == "dx.op.binary.i32"
@@ -662,6 +827,23 @@ impl Module {
             });
         }
         live
+    }
+
+    #[cfg(test)]
+    pub(crate) fn atomic_add_and_cmpxchg_counts(&self) -> (usize, usize) {
+        let live = self.live();
+        let (mut adds, mut xchgs) = (0, 0);
+        for (idx, inst) in self.insts.iter().enumerate() {
+            if !live[idx] {
+                continue;
+            }
+            match inst.op {
+                Op::AtomicRmw(Rmw::Add, ..) => adds += 1,
+                Op::CmpXchg(..) => xchgs += 1,
+                _ => {}
+            }
+        }
+        (adds, xchgs)
     }
 
     pub fn write(&self) -> Vec<u8> {
@@ -1358,6 +1540,79 @@ mod tests {
         assert!(successors(Some(Term::Ret)).is_empty());
         assert_eq!(&*successors(Some(Term::Br(7))), &[7]);
         assert_eq!(&*successors(Some(Term::CondBr(V::Const(0), 3, 5))), &[3, 5]);
+    }
+
+    #[test]
+    fn has_negated_addend_recognises_negations_across_selects_and_cyclic_phis() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let src_ty = m.func_ty(i32t, vec![i32t]);
+        let src = m.function("src", src_ty, Some(Attr::NoUnwind), false);
+        let b = m.new_block();
+        let (k0, k1, k5, k7, km1) = (m.i32(0), m.i32(1), m.i32(5), m.i32(7), m.i32(u32::MAX));
+        let c = m.bool(true);
+        let x = m.call(b, src, vec![k0]);
+        let y = m.call(b, src, vec![k1]);
+
+        let sub_zero = m.bin(b, Bin::Sub, k0, x);
+        let mul_right = m.bin(b, Bin::Mul, x, km1);
+        let mul_left = m.bin(b, Bin::Mul, km1, x);
+        let not_xor = m.bin(b, Bin::Xor, x, km1);
+        let not_xor_left = m.bin(b, Bin::Xor, km1, x);
+        let not_sub = m.bin(b, Bin::Sub, km1, x);
+        let twos_right = m.bin(b, Bin::Add, not_xor, k1);
+        let twos_left = m.bin(b, Bin::Add, k1, not_xor_left);
+        let twos_from_sub = m.bin(b, Bin::Add, not_sub, k1);
+        let twos_sub_m1 = m.bin(b, Bin::Sub, not_xor, km1);
+
+        for v in [
+            sub_zero,
+            mul_right,
+            mul_left,
+            twos_right,
+            twos_left,
+            twos_from_sub,
+            twos_sub_m1,
+        ] {
+            assert!(m.has_negated_addend(v));
+        }
+
+        // Guarded selects around both the negation and an intermediate `~x`.
+        let sel_neg = m.select(b, c, y, sub_zero);
+        let sel_not = m.select(b, c, not_xor, y);
+        let twos_over_sel = m.bin(b, Bin::Add, sel_not, k1);
+        assert!(m.has_negated_addend(sel_neg));
+        assert!(m.has_negated_addend(twos_over_sel));
+
+        // Cyclic phi loops terminate without infinite recursion.
+        let lp = m.new_block();
+        let cyc_neg = m.phi(lp, i32t);
+        m.set_phi(cyc_neg, vec![(cyc_neg, lp), (mul_right, b)]);
+        assert!(m.has_negated_addend(cyc_neg));
+
+        let cyc_pos = m.phi(lp, i32t);
+        m.set_phi(cyc_pos, vec![(cyc_pos, lp), (x, b)]);
+        assert!(!m.has_negated_addend(cyc_pos));
+
+        // Non-negated expressions and constants stay on `atomicrmw add`.
+        let plus_five = m.bin(b, Bin::Add, x, k5);
+        let plus_one = m.bin(b, Bin::Add, x, k1);
+        let seven_minus = m.bin(b, Bin::Sub, k7, x);
+        let minus_one = m.bin(b, Bin::Sub, x, k1);
+        let zero_minus_const = m.bin(b, Bin::Sub, k0, k5);
+        for v in [
+            k0,
+            km1,
+            k5,
+            x,
+            plus_five,
+            plus_one,
+            seven_minus,
+            minus_one,
+            zero_minus_const,
+        ] {
+            assert!(!m.has_negated_addend(v));
+        }
     }
 
     /// The written bytes are pinned to what the writer produced before the
