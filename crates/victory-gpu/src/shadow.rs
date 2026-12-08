@@ -277,16 +277,28 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
 }
 
 /// Resolve `(min_bytes, max_bytes)` from the adapter's local VRAM budget and
-/// optional explicit MiB overrides from `VICTORY_CARD_BUFFERS_MIN_MB` /
-/// `VICTORY_CARD_BUFFERS_MB`.
+/// optional explicit overrides from `VICTORY_CARD_BUFFERS_MIN_MB` /
+/// `VICTORY_CARD_BUFFERS_MIN_KB` / `VICTORY_CARD_BUFFERS_MB`.
+///
+/// `MIN_MB` wins over `MIN_KB` when both are set: the launchers set
+/// `MIN_KB=64` on every run (every title buffer eligible, after fxceless
+/// c36971b2), so otherwise the MiB switch the frame line names could never
+/// take effect. `MIN_KB` is the one that can go under 1 MiB.
 fn resolve_card_limits(
     local_vram_budget: Option<u64>,
     min_mb_override: Option<u64>,
+    min_kb_override: Option<u64>,
     max_mb_override: Option<u64>,
 ) -> (u64, u64) {
     const MIB: u64 = 1 << 20;
     let (default_min_mb, default_max_mb) = default_card_limits_mb(local_vram_budget);
-    let min_bytes = min_mb_override.unwrap_or(default_min_mb).saturating_mul(MIB).max(MIB);
+    let min_bytes = if let Some(mb) = min_mb_override {
+        mb.saturating_mul(MIB).max(MIB)
+    } else if let Some(kib) = min_kb_override.filter(|&kib| kib > 0) {
+        kib.saturating_mul(1024)
+    } else {
+        default_min_mb.saturating_mul(MIB).max(MIB)
+    };
     let max_bytes = max_mb_override.unwrap_or(default_max_mb).saturating_mul(MIB);
     (min_bytes, max_bytes)
 }
@@ -294,7 +306,8 @@ fn resolve_card_limits(
 /// The smallest title buffer whose copy goes to the card's memory, and the
 /// most bytes of such copies (their "before" twins not counted: a copy
 /// shaders write takes its size twice), both in bytes:
-/// `VICTORY_CARD_BUFFERS_MIN_MB` and `VICTORY_CARD_BUFFERS_MB`.
+/// `VICTORY_CARD_BUFFERS_MIN_MB` (wins over `VICTORY_CARD_BUFFERS_MIN_KB`
+/// when both are set) and `VICTORY_CARD_BUFFERS_MB`.
 /// Defaults scale with the adapter's local VRAM budget (16 MiB / 512 MiB on
 /// `<= 12 GiB` budgets, 4 MiB / 2048 MiB on 16 GB cards, 1 MiB / up to 8192 MiB
 /// on `>= 20 GiB` budgets), and explicit env vars always override.
@@ -303,24 +316,20 @@ fn card_limits() -> (u64, u64) {
     *LIMITS.get_or_init(|| {
         let env_mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
         let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
-        let (mut min_bytes, max_bytes) = resolve_card_limits(
+        // `MIN_KB` (after fxceless c36971b2) says the least size in KiB, so
+        // that it can go under 1 MiB: 64 is every title buffer. Copies under
+        // 1 MiB are nearly all there are and few bytes; in the PC's memory
+        // every load, store and atomic a shader does on them crosses the bus.
+        // An explicit `MIN_MB` wins over it, so that a run can put only the
+        // big buffers on the card without the launcher's 64 KiB default
+        // quietly overriding it.
+        let (min_bytes, max_bytes) = resolve_card_limits(
             vram_budget,
             env_mb("VICTORY_CARD_BUFFERS_MIN_MB"),
+            env_mb("VICTORY_CARD_BUFFERS_MIN_KB"),
             env_mb("VICTORY_CARD_BUFFERS_MB"),
         );
-        // `VICTORY_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
-        // least size in KiB, so that it can go under 1 MiB: 64 is every title
-        // buffer. Copies under 1 MiB are nearly all there are and few bytes;
-        // in the PC's memory every load, store and atomic a shader does on
-        // them crosses the bus.
-        if let Some(kib) = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok())
-            && kib > 0
-        {
-            min_bytes = kib << 10;
-        }
-        if card_all() {
-            min_bytes = 0;
-        }
+        let min_bytes = if card_all() { 0 } else { min_bytes };
         tracing::info!(
             vram_budget_mb = vram_budget.map(|b| b >> 20),
             card_buffers_min_kb = min_bytes >> 10,
@@ -2240,8 +2249,8 @@ static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// For the frame-rate line: where the CPU's search for shader writes goes
 /// (per frame). A copy of a title buffer can go to the card's memory,
-/// where the card does the search (`VICTORY_CARD_BUFFERS_MIN_MB`); a
-/// window outside buffers cannot as the code stands.
+/// where the card does the search ([`card_limits`]); a window outside
+/// buffers cannot as the code stands.
 pub(crate) fn back_line(frames: f64) {
     let c: Vec<f64> = BACK_CLASS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if c.iter().all(|&v| v == 0.0) {
@@ -2251,7 +2260,8 @@ pub(crate) fn back_line(frames: f64) {
     tracing::info!(
         "shader writes looked for on the CPU per frame: {:.1} MB compared in {:.0} ranges of windows outside buffers ({:.1} MB \
          snapshotted), {:.1} MB in {:.0} ranges of title buffers' copies ({:.1} MB snapshotted), of them {:.1} MB in copies \
-         of 1 MiB or more (VICTORY_CARD_BUFFERS_MIN_MB=1 would have the card look there)",
+         of 1 MiB or more that have no card side (the card looks there when it has room: `no card copy` lines name the \
+         refusals, VICTORY_CARD_BUFFERS_MIN_MB the smallest that may go)",
         mb(c[2]),
         c[5],
         mb(c[0]),
@@ -6985,10 +6995,24 @@ mod window_tests {
         assert_eq!(default_card_limits_mb(Some(48 * GIB)), (1, 8192));
 
         // Explicit env overrides always win, clamp min to >= 1 MiB, and saturate on overflow.
-        assert_eq!(resolve_card_limits(Some(32 * GIB), Some(8), Some(4096)), (8 * MIB, 4096 * MIB));
-        assert_eq!(resolve_card_limits(Some(12 * GIB), Some(0), Some(1024)), (MIB, 1024 * MIB));
-        assert_eq!(resolve_card_limits(None, Some(u64::MAX), Some(u64::MAX)), (u64::MAX, u64::MAX));
-        assert_eq!(resolve_card_limits(None, None, None), (16 * MIB, 512 * MIB));
+        assert_eq!(resolve_card_limits(Some(32 * GIB), Some(8), None, Some(4096)), (8 * MIB, 4096 * MIB));
+        assert_eq!(resolve_card_limits(Some(12 * GIB), Some(0), None, Some(1024)), (MIB, 1024 * MIB));
+        assert_eq!(resolve_card_limits(None, Some(u64::MAX), None, Some(u64::MAX)), (u64::MAX, u64::MAX));
+        assert_eq!(resolve_card_limits(None, None, None, None), (16 * MIB, 512 * MIB));
+    }
+
+    #[test]
+    fn card_buffer_min_mb_wins_over_the_launchers_min_kb() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        // The launchers set MIN_KB=64 on every run; a run that names MIN_MB
+        // must not be silently kept at 64 KiB by that default.
+        assert_eq!(resolve_card_limits(None, Some(1), Some(64), None), (MIB, 512 * MIB));
+        assert_eq!(resolve_card_limits(None, None, Some(64), None), (64 << 10, 512 * MIB));
+        assert_eq!(resolve_card_limits(None, Some(8), Some(64), Some(4096)), (8 * MIB, 4096 * MIB));
+        // A KiB value of 0 (or one that does not parse) leaves the default.
+        assert_eq!(resolve_card_limits(None, None, Some(0), None), (16 * MIB, 512 * MIB));
+        assert_eq!(resolve_card_limits(Some(8 * GIB), None, Some(512), None), (512 << 10, 1474 * MIB));
     }
 
     #[test]
