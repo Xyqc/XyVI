@@ -1257,13 +1257,19 @@ mod binds {
     }
 
     /// The value of a `name = value` line (case aside), comments cut.
+    /// A leading UTF-8 BOM is stripped before the name is compared, and `;` starts an inline
+    /// comment the same way the input module parses bindings.ini.
     fn setting<'a>(line: &'a str, name: &str) -> Option<&'a str> {
-        let (k, v) = line.split('#').next()?.split_once('=')?;
+        let line = line.strip_prefix('\u{FEFF}').unwrap_or(line);
+        let (k, v) = line.split(['#', ';']).next()?.split_once('=')?;
         k.trim().eq_ignore_ascii_case(name).then_some(v)
     }
 
+    /// `name` set to `value` (its first line replaced, others of it dropped), written.
+    /// A leading UTF-8 BOM, if any, is kept on write.
     fn with(text: &str, name: &str, value: &str) -> String {
         let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        let bom = text.starts_with('\u{FEFF}');
         let mut out: Vec<String> = Vec::new();
         let mut done = false;
         for line in text.lines() {
@@ -1279,7 +1285,11 @@ mod binds {
         if !done {
             out.push(format!("{name} = {value}"));
         }
-        out.join(end) + end
+        let mut result = out.join(end) + end;
+        if bom {
+            result.insert(0, '\u{FEFF}');
+        }
+        result
     }
 
     /// A key as the bindings file names it (what the input module reads).
@@ -1482,6 +1492,23 @@ mod tests {
         for line in ABOUT_S_RES {
             assert!(line.len() <= COLUMNS as usize && line.bytes().all(|b| glyph(b) != glyph(b'#') || b == b'#'), "{line}");
         }
+    }
+
+    /// A bindings.ini written by Notepad begins with a UTF-8 BOM: the menu
+    /// still finds the row it changes instead of adding a second one, and a
+    /// `;` comment is cut like `#` (the input module reads the file).
+    #[test]
+    fn a_bom_and_semicolon_comments_do_not_hide_a_binding() {
+        let text = "\u{feff}Y = F\r\nRT = Mouse1\r\nY = G\r\n";
+        let edited = binds::edited(text, "Y", "E");
+        assert_eq!(edited, "\u{feff}Y = E\r\nRT = Mouse1\r\n");
+        let b = binds::Binds::of(&edited);
+        assert_eq!((b.value("Y").as_str(), b.value("RT").as_str()), ("E", "MOUSE1"));
+
+        let text = "Y = F ; car\r\nRT = Mouse1\r\n";
+        let edited = binds::edited(text, "Y", "E");
+        assert_eq!(edited, "Y = E\r\nRT = Mouse1\r\n");
+        assert!(!edited.starts_with('\u{feff}'), "a BOM is not added");
     }
 
     #[test]
