@@ -36,11 +36,14 @@ mem = re.compile(
     r'(?P<commit>\d+) MB left to commit')
 # The card's clock line (host.rs), once a second while playing.
 busy = re.compile(r'the card about (\d+)% busy by this count')
+# The Dec 9 write-combined line (host.rs): MB a frame read by movntdqa.
+stream = re.compile(r'title memory read per frame by 16-byte non-temporal loads: (\d+(?:\.\d+)?) MB')
 
 rows = []
 last_room = None
 last_memory = None
 last_busy = None
+last_stream = None
 for line in open(path, 'r', encoding='utf-8', errors='replace'):
     line = ansi.sub('', line)
     b = busy.search(line)
@@ -54,6 +57,9 @@ for line in open(path, 'r', encoding='utf-8', errors='replace'):
         mm = mem.search(line)
         if mm:
             last_memory = {k: int(v) for k, v in mm.groupdict().items()}
+        ss = stream.search(line)
+        if ss:
+            last_stream = float(ss.group(1))
         continue
     w = wait.search(line)
     rows.append(dict(
@@ -62,7 +68,7 @@ for line in open(path, 'r', encoding='utf-8', errors='replace'):
         cm=float(m.group('cm')), cmb=float(m.group('cMB')), tm=float(m.group('tm')), tmb=float(m.group('tMB')),
         gpu=float(m.group('gpu')), back=float(m.group('back')), bmb=float(m.group('bMB')),
         draws=int(m.group('draws')), drop=int(m.group('drop')), wait=int(w.group(1)) if w else -1,
-        memory=last_memory, busy=last_busy))
+        memory=last_memory, busy=last_busy, stream=last_stream))
 
 
 def stats(name, a):
@@ -82,6 +88,10 @@ def stats(name, a):
           f"{statistics.fmean(x['tmb'] for x in a):.1f}MB gpu={statistics.fmean(x['gpu'] for x in a):.1f}ms "
           f"back={statistics.fmean(x['back'] for x in a):.1f}ms draws={statistics.fmean(x['draws'] for x in a):.0f} "
           f"wait={a[-1]['wait']}")
+    st = [x['stream'] for x in a if x['stream'] is not None]
+    if st:
+        print(f"{name} MOVNTDQA: {statistics.fmean(st):.1f} MB/frame avg read by the streaming copy "
+              f"({min(st):.1f}-{max(st):.1f})")
 
 
 def resources(name, a):

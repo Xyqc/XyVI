@@ -1426,6 +1426,45 @@ mod tests {
         }
     }
 
+    /// A title range the title asked for write-combined is read by the
+    /// streaming copy (`safecopy::copy_stream`), bytes and all; after the
+    /// range is let go, the same bytes still arrive by the ordinary copy.
+    #[test]
+    fn write_combined_title_memory_is_read_by_the_streaming_copy() {
+        use windows_sys::Win32::System::Memory::*;
+        const PAGE_WRITECOMBINE: u32 = 0x400;
+        const LEN: usize = 5 * 4096 + 123;
+        // SAFETY: our allocation, committed write-combined.
+        unsafe {
+            let at = VirtualAlloc(
+                std::ptr::null(),
+                LEN,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE | PAGE_WRITECOMBINE,
+            )
+            .cast::<u8>();
+            assert!(!at.is_null());
+            for i in 0..LEN {
+                at.add(i).write((i * 17 + 3) as u8);
+            }
+            // The stores may sit in the write-combining buffers until ordered.
+            std::arch::x86_64::_mm_sfence();
+            crate::shadow::title_memory_write_combined(at as usize, LEN);
+            let before = crate::safecopy::take_streamed();
+            let mut out = vec![0xEEu8; LEN];
+            super::copy_mapped(out.as_mut_ptr(), at, LEN, false);
+            let after = crate::safecopy::take_streamed();
+            assert!(out.iter().enumerate().all(|(i, &b)| b == (i * 17 + 3) as u8));
+            assert!(after >= before + LEN as u64, "{after} streamed after {before}, for {LEN} bytes");
+            // Let go: the same bytes go by the ordinary copy and arrive.
+            crate::shadow::write_combined_freed(at as usize, LEN);
+            let mut out = vec![0xEEu8; 123];
+            super::copy_mapped(out.as_mut_ptr(), at.add(4096), 123, false);
+            assert!(out.iter().enumerate().all(|(i, &b)| b == ((4096 + i) * 17 + 3) as u8));
+            assert_ne!(VirtualFree(at.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
     /// Zeros for a title destination that went meanwhile are no fault.
     #[test]
     fn zeros_where_nothing_is_are_lost() {
