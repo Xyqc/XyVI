@@ -10567,6 +10567,15 @@ fn read_plain(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if crate::safecopy::on() {
+        // The title's write-combined heaps are read at 0.6 GB/s by `rep
+        // movsb` and 4.4-4.9 GB/s by 16-byte non-temporal loads: they are
+        // most of what a refresh copies (`safecopy::tests::
+        // write_combined_read_speed`).
+        if len >= 64 && crate::safecopy::sse41() && crate::shadow::write_combined(src as u64, len as u64) {
+            // SAFETY: the destination is mapped writable memory of `len`
+            // bytes; a source page that is not there fails the copy.
+            return unsafe { crate::safecopy::copy_stream(dst, src, len) };
+        }
         // SAFETY: the destination is mapped writable memory of `len` bytes;
         // a source page that is not there fails the copy.
         return unsafe { crate::safecopy::copy(dst, src, len) };
@@ -11094,6 +11103,15 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
+        {
+            let streamed = crate::safecopy::take_streamed() as f64 / 1e6 / frames;
+            if streamed > 0.0 {
+                tracing::info!(
+                    "title memory read per frame by 16-byte non-temporal loads: {streamed:.1} MB of write-combined copies \
+                     (`movntdqa`: 4.4-4.9 GB/s here against `rep movsb`'s 0.6, safecopy::tests::write_combined_read_speed)"
+                );
+            }
+        }
         submit_split_line(frames);
         fresh_open_line(frames);
         crate::mesh_rest::line(frames);

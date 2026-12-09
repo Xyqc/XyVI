@@ -83,6 +83,81 @@ std::arch::global_asm!(
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
+    ".globl victory_safe_stream",
+    ".globl victory_safe_stream_at",
+    ".globl victory_safe_stream_after",
+    ".globl victory_safe_stream_failed",
+    // rcx destination, rdx source (write-combined title memory), r8 bytes.
+    // 16-byte loads through the non-temporal hint, which is the fast way to
+    // read the title's write-combined heaps: `rep movsb` copied them at
+    // 0.6 GB/s and these at 4.4-4.9 GB/s on the i7-13700H
+    // (`tests::write_combined_read_speed`). eax: whether all were copied.
+    "victory_safe_stream:",
+    "mov r10, rsi",
+    "mov r11, rdi",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "mov rcx, r8",
+    "victory_safe_stream_at:",
+    "test rcx, rcx",
+    "jz 24f",
+    // Up to the next 16-byte boundary, so the loads may be aligned.
+    "20:",
+    "test rsi, 15",
+    "jz 21f",
+    "mov al, byte ptr [rsi]",
+    "mov byte ptr [rdi], al",
+    "inc rsi",
+    "inc rdi",
+    "dec rcx",
+    "jz 24f",
+    "jmp 20b",
+    "21:",
+    "cmp rcx, 64",
+    "jb 23f",
+    "22:",
+    "movntdqa xmm0, xmmword ptr [rsi]",
+    "movntdqa xmm1, xmmword ptr [rsi + 16]",
+    "movntdqa xmm2, xmmword ptr [rsi + 32]",
+    "movntdqa xmm3, xmmword ptr [rsi + 48]",
+    "movdqu xmmword ptr [rdi], xmm0",
+    "movdqu xmmword ptr [rdi + 16], xmm1",
+    "movdqu xmmword ptr [rdi + 32], xmm2",
+    "movdqu xmmword ptr [rdi + 48], xmm3",
+    "add rsi, 64",
+    "add rdi, 64",
+    "sub rcx, 64",
+    "cmp rcx, 64",
+    "jae 22b",
+    "23:",
+    "cmp rcx, 16",
+    "jb 24f",
+    "movntdqa xmm0, xmmword ptr [rsi]",
+    "movdqu xmmword ptr [rdi], xmm0",
+    "add rsi, 16",
+    "add rdi, 16",
+    "sub rcx, 16",
+    "jmp 23b",
+    "24:",
+    "test rcx, rcx",
+    "jz victory_safe_stream_after",
+    "25:",
+    "mov al, byte ptr [rsi]",
+    "mov byte ptr [rdi], al",
+    "inc rsi",
+    "inc rdi",
+    "dec rcx",
+    "jnz 25b",
+    "victory_safe_stream_after:",
+    "mov eax, 1",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
+    "victory_safe_stream_failed:",
+    "xor eax, eax",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
     ".globl victory_safe_put",
     ".globl victory_safe_put_at",
     ".globl victory_safe_put_after",
@@ -222,6 +297,10 @@ unsafe extern "system" {
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
     fn victory_safe_copy_failed();
+    fn victory_safe_stream(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn victory_safe_stream_at();
+    fn victory_safe_stream_after();
+    fn victory_safe_stream_failed();
     fn victory_safe_put(dst: *mut u8, was: *const u8, now: *const u8, blocks: usize) -> u32;
     fn victory_safe_put_at();
     fn victory_safe_put_after();
@@ -445,6 +524,35 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
     unsafe { victory_safe_copy(dst, src, len, small_copy()) != 0 }
 }
 
+/// Bytes copied by [`copy_stream`] since the last [`take_streamed`].
+static STREAMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`STREAMED`], taken.
+pub(crate) fn take_streamed() -> u64 {
+    STREAMED.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`copy`] of a title range that is write-combined (the game's GPU-visible
+/// heaps), by 16-byte non-temporal loads: the uncached reads `rep movsb`
+/// does at 0.6 GB/s go at 4.4-4.9 GB/s (`tests::write_combined_read_speed`
+/// on the i7-13700H). Only where [`sse41`] says the processor has them.
+///
+/// # Safety
+/// As [`copy`]'s, and the whole range lies in one write-combined region of
+/// title memory.
+pub(crate) unsafe fn copy_stream(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    STREAMED.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: a fault on either side leaves through the failing exit
+    // ([`failing_exit`]); the rest is the caller's.
+    unsafe { victory_safe_stream(dst, src, len) != 0 }
+}
+
+/// Whether the processor has SSE4.1, and so `movntdqa`.
+pub(crate) fn sse41() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::arch::is_x86_feature_detected!("sse4.1"))
+}
+
 /// Copies under this many bytes go by SSE2 moves, the rest by `rep movsb`
 /// (`VICTORY_SMALL_COPY=<bytes>`, 1024; `0`: all by `rep movsb`, as before).
 /// On a Ryzen 7 3700X `rep movsb` copied 256-byte pieces at 3.9-6.0 GB/s
@@ -462,6 +570,10 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     let (from, to) = (victory_safe_copy_at as *const () as usize, victory_safe_copy_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_copy_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_stream_at as *const () as usize, victory_safe_stream_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_stream_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_put_at as *const () as usize, victory_safe_put_after as *const () as usize);
     if (from..to).contains(&at) {
@@ -617,6 +729,171 @@ mod tests {
             now[0] = 1;
             assert!(put_changed(pages.0, &was, &now));
         }
+    }
+
+    /// How fast title memory can be read when it is write-combined (the
+    /// game's GPU-visible heaps are): `rep movsb`, as [`copy`] uses, against
+    /// 16-byte loads that bypass the cache (`movntdqa`). Not a test: run it
+    /// to see what a copy of the frame's bytes costs here.
+    ///
+    /// `cargo test --release -p victory-gpu --lib write_combined_read_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measures the machine, asserts nothing"]
+    fn write_combined_read_speed() {
+        use std::arch::x86_64::_mm_sfence;
+        use std::time::Instant;
+        const PAGE_WRITECOMBINE: u32 = 0x400;
+        const LEN: usize = 32 << 20;
+        struct Wc(*mut u8);
+        impl Drop for Wc {
+            fn drop(&mut self) {
+                // SAFETY: our allocation.
+                unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
+            }
+        }
+        // SAFETY: a fresh allocation, committed write-combined.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                LEN,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE | PAGE_WRITECOMBINE,
+            )
+        };
+        assert!(!at.is_null());
+        let src = Wc(at.cast());
+        let dst = Pages::new(LEN);
+        // SAFETY: inside both allocations. WC writes are visible after sfence.
+        unsafe {
+            std::ptr::write_bytes(src.0, 0x5A, LEN);
+            _mm_sfence();
+        }
+        fn rate(name: &str, len: usize, runs: u32, mut f: impl FnMut()) {
+            let mut best = f64::MAX;
+            for _ in 0..runs {
+                let began = Instant::now();
+                f();
+                best = best.min(began.elapsed().as_secs_f64());
+            }
+            println!("{name}: {:.2} GB/s (best of {runs})", len as f64 / best / 1e9);
+        }
+        // SAFETY: source and destination are LEN bytes.
+        let mut rep = || assert!(unsafe { copy(dst.0, src.0, LEN) });
+        rate("rep movsb, 32 MiB in one", LEN, 3, &mut rep);
+        // The same bytes as 4 KiB pages: what `Shadow::take` does.
+        let mut pages = || {
+            let mut at = 0;
+            while at < LEN {
+                assert!(unsafe { copy(dst.0.add(at), src.0.add(at), 4096) });
+                at += 4096;
+            }
+        };
+        rate("rep movsb, 4 KiB pages", LEN, 3, &mut pages);
+        // SAFETY: source and destination are LEN bytes.
+        let mut streamed_asm = || assert!(unsafe { copy_stream(dst.0, src.0, LEN) });
+        rate("copy_stream (movntdqa), 32 MiB in one", LEN, 3, &mut streamed_asm);
+        let mut streamed_asm_pages = || {
+            let mut at = 0;
+            while at < LEN {
+                assert!(unsafe { copy_stream(dst.0.add(at), src.0.add(at), 4096) });
+                at += 4096;
+            }
+        };
+        rate("copy_stream (movntdqa), 4 KiB pages", LEN, 3, &mut streamed_asm_pages);
+        // SAFETY: source and destination are LEN bytes, both 16-byte aligned.
+        unsafe {
+            #[target_feature(enable = "sse4.1")]
+            unsafe fn stream(dst: *mut u8, src: *const u8, len: usize) {
+                use std::arch::x86_64::{__m128i, _mm_stream_load_si128, _mm_storeu_si128};
+                // SAFETY: both ranges are `len` bytes, as the caller vouches.
+                unsafe {
+                    let mut at = 0;
+                    while at + 64 <= len {
+                        let a = _mm_stream_load_si128(src.add(at).cast::<__m128i>());
+                        let b = _mm_stream_load_si128(src.add(at + 16).cast::<__m128i>());
+                        let c = _mm_stream_load_si128(src.add(at + 32).cast::<__m128i>());
+                        let d = _mm_stream_load_si128(src.add(at + 48).cast::<__m128i>());
+                        _mm_storeu_si128(dst.add(at).cast(), a);
+                        _mm_storeu_si128(dst.add(at + 16).cast(), b);
+                        _mm_storeu_si128(dst.add(at + 32).cast(), c);
+                        _mm_storeu_si128(dst.add(at + 48).cast(), d);
+                        at += 64;
+                    }
+                    while at + 16 <= len {
+                        let a = _mm_stream_load_si128(src.add(at).cast::<__m128i>());
+                        _mm_storeu_si128(dst.add(at).cast(), a);
+                        at += 16;
+                    }
+                    std::ptr::copy_nonoverlapping(src.add(at), dst.add(at), len - at);
+                }
+            }
+            let mut streamed = || stream(dst.0, src.0, LEN);
+            rate("movntdqa, 32 MiB in one", LEN, 3, &mut streamed);
+            let mut streamed_pages = || {
+                let mut at = 0;
+                while at < LEN {
+                    stream(dst.0.add(at), src.0.add(at), 4096);
+                    at += 4096;
+                }
+            };
+            rate("movntdqa, 4 KiB pages", LEN, 3, &mut streamed_pages);
+            // Ordinary vector loads, for comparison.
+            #[target_feature(enable = "avx2")]
+            unsafe fn vector(dst: *mut u8, src: *const u8, len: usize) {
+                use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+                // SAFETY: both ranges are `len` bytes, as the caller vouches.
+                unsafe {
+                    let mut at = 0;
+                    while at + 32 <= len {
+                        let a = _mm256_loadu_si256(src.add(at).cast::<__m256i>());
+                        _mm256_storeu_si256(dst.add(at).cast(), a);
+                        at += 32;
+                    }
+                    std::ptr::copy_nonoverlapping(src.add(at), dst.add(at), len - at);
+                }
+            }
+            let mut vectored = || vector(dst.0, src.0, LEN);
+            rate("AVX2 movdqu, 32 MiB in one", LEN, 3, &mut vectored);
+        }
+        // SAFETY: sfence orders the stores before the reads above.
+        unsafe { _mm_sfence() };
+        assert_eq!(
+            // SAFETY: inside the destination.
+            unsafe { std::slice::from_raw_parts(dst.0, 32) },
+            [0x5A; 32]
+        );
+    }
+
+    /// [`copy_stream`] at every length and alignment, and a source page that
+    /// is not there failing it as [`copy`] fails.
+    #[test]
+    fn streams_every_length_and_alignment() {
+        assert!(on());
+        if !sse41() {
+            // The asm is `movntdqa`; the caller asks `sse41` first.
+            return;
+        }
+        let (a, b) = (Pages::new(1 << 16), Pages::new(1 << 16));
+        a.fill();
+        for len in [0usize, 1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 255, 513, 1023, 1024, 1025, 4095, 4096, 4097, 60_000] {
+            for (da, sa) in [(0usize, 0usize), (1, 0), (0, 3), (5, 2), (3, 7)] {
+                // SAFETY: inside the two allocations.
+                unsafe {
+                    std::ptr::write_bytes(b.0, 0xEE, b.1);
+                    assert!(copy_stream(b.0.add(da), a.0.add(sa), len));
+                    let (to, from) = (std::slice::from_raw_parts(b.0, b.1), std::slice::from_raw_parts(a.0, a.1));
+                    assert_eq!(to[da..da + len], from[sa..sa + len]);
+                    assert!(to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xEE));
+                }
+            }
+        }
+        let pages = Pages::new(2 << 12);
+        pages.fill();
+        // SAFETY: a page of our allocation.
+        unsafe { VirtualFree(pages.0.add(4096).cast(), 4096, MEM_DECOMMIT) };
+        let mut out = vec![0u8; 8192];
+        // SAFETY: the destination is ours; the second source page is gone.
+        assert!(!unsafe { copy_stream(out.as_mut_ptr(), pages.0, 8192) });
     }
 
     /// [`merge`] against what it is to do, byte by byte, for every kind of

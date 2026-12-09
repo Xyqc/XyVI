@@ -2595,6 +2595,10 @@ pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
 static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
 
+/// Bumped whenever [`WRITE_COMBINED`] changes, so that a thread's last hit
+/// ([`write_combined`]) is not trusted across a mapping's let-go.
+static WC_GEN: AtomicU64 = AtomicU64::new(1);
+
 /// The title asked for `[at, at + len)` write-combined: its CPU writes the
 /// memory and does not read it (reads of such memory are uncached on the
 /// console, the GDK's read-back memory is cacheable).
@@ -2604,6 +2608,7 @@ pub fn title_memory_write_combined(at: usize, len: usize) {
     }
     let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
     all.push((at as u64, (at + len) as u64));
+    WC_GEN.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
@@ -2618,6 +2623,7 @@ pub(crate) fn write_combined_freed(at: usize, len: usize) {
             to <= at || from >= end
         }
     });
+    WC_GEN.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Whether all of `[start, start + len)` lies in write-combined title memory
@@ -2626,6 +2632,32 @@ fn is_write_combined(start: u64, len: u64) -> bool {
     let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
     all.iter()
         .any(|&(from, to)| from <= start && start + len <= to)
+}
+
+/// [`is_write_combined`], with the last region a thread found kept beside
+/// it: a refresh reads page after page of one region, and taking the
+/// registry's lock for each page cost more than the look itself.
+pub(crate) fn write_combined(start: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let end = start.saturating_add(len);
+    let generation = WC_GEN.load(Ordering::Relaxed);
+    thread_local! {
+        static LAST: std::cell::Cell<Option<(u64, u64, u64)>> = const { std::cell::Cell::new(None) };
+    }
+    if LAST.with(|last| last.get().is_some_and(|(from, to, g)| g == generation && from <= start && end <= to)) {
+        return true;
+    }
+    let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
+    let hit = all.iter().copied().find(|&(from, to)| from <= start && end <= to);
+    drop(all);
+    if let Some((from, to)) = hit {
+        LAST.with(|last| last.set(Some((from, to, generation))));
+        true
+    } else {
+        false
+    }
 }
 
 /// Whether what shaders write into copies in the card's memory of
@@ -6928,7 +6960,7 @@ pub(crate) fn exact_line(frames: f64) {
 
 #[cfg(test)]
 mod write_combined_tests {
-    use super::{is_write_combined, title_memory_write_combined, write_combined_freed};
+    use super::{is_write_combined, title_memory_write_combined, write_combined, write_combined_freed};
 
     /// A copy counts as write-combined only inside one such region, and not
     /// after the region is let go (part of it or the whole allocation).
@@ -6938,6 +6970,8 @@ mod write_combined_tests {
         let base = 0x7f00_0000_0000usize;
         title_memory_write_combined(base, 0x100_0000);
         assert!(is_write_combined(base as u64, 0x1000));
+        assert!(write_combined(base as u64, 0x1000), "the cached look");
+        assert!(write_combined(base as u64 + 0x1000, 0x1000), "the same region again");
         assert!(is_write_combined(base as u64 + 0xff_f000, 0x1000));
         assert!(
             !is_write_combined(base as u64 + 0xff_f000, 0x2000),
@@ -6947,10 +6981,15 @@ mod write_combined_tests {
             !is_write_combined(base as u64 - 0x1000, 0x2000),
             "before its start"
         );
+        assert!(!write_combined(base as u64 - 0x1000, 0x2000), "a miss is not kept");
         write_combined_freed(base + 0x10_0000, 0x1000);
         assert!(
             !is_write_combined(base as u64, 0x1000),
             "part of it decommitted"
+        );
+        assert!(
+            !write_combined(base as u64, 0x1000),
+            "the cached look is not trusted after the region changes"
         );
         let other = base + 0x1000_0000;
         title_memory_write_combined(other, 0x10_0000);
